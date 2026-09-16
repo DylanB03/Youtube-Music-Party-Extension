@@ -364,6 +364,9 @@ export class PartyRoom {
   }
 
   async webSocketClose(socket: WebSocket): Promise<void> {
+    // Finish the peer's close handshake before asynchronous room cleanup.
+    // Calling close again is harmless when the runtime already replied.
+    socket.close(1000, "Connection closed");
     await this.load();
     await this.disconnect(socket);
   }

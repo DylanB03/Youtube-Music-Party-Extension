@@ -17,6 +17,8 @@ All notable changes to this project are documented in this file.
 - Fix room-expiration races, duplicate queue reorder entries, invalid room
   creation requests, and unintended queue skips after seeking backward.
 - Replace KV request counters with native Cloudflare rate-limit bindings.
+- Backend follow-up: complete client-initiated WebSocket close handshakes
+  before room cleanup, avoiding delayed abnormal disconnects during reconnects.
 
 ### Changed
 

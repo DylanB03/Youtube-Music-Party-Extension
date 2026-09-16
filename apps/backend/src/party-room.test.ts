@@ -4,7 +4,7 @@ import { PartyRoom } from "./party-room";
 import { createRoomAuth } from "./domain/room-auth";
 import type { Env } from "./types";
 
-function harness() {
+function harness(socketReadyState: number = WebSocket.OPEN) {
   const room: PartyRoomState = {
     roomId: "room", inviteCode: "ABC123", revision: 1, hostParticipantId: "host",
     permissions: defaultPermissions(), playback: { ...emptyPlayback(1_000), track: { videoId: "song" } }, queue: [],
@@ -22,7 +22,7 @@ function harness() {
     setAlarm: vi.fn(async () => undefined),
   };
   const socket = {
-    readyState: WebSocket.OPEN,
+    readyState: socketReadyState,
     deserializeAttachment: () => ({ participantId: "guest", displayName: "Guest", messageWindowStartedAtMs: 1_000, messageCount: 0 }),
     serializeAttachment: vi.fn(), send: vi.fn(), close: vi.fn(),
   };
@@ -35,6 +35,22 @@ function harness() {
 
 describe("room lifecycle orchestration", () => {
   afterEach(() => { vi.useRealTimers(); });
+
+  it("completes the WebSocket close handshake before loading room state", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(2_000);
+    const { object, room, storage, socket } = harness(WebSocket.CLOSING);
+    socket.close.mockImplementation(() => { socket.readyState = WebSocket.CLOSED; });
+
+    const closing = object.webSocketClose(socket as unknown as WebSocket);
+
+    expect(socket.close).toHaveBeenCalledWith(1000, "Connection closed");
+    await closing;
+    expect(room.participants.find((participant) => participant.participantId === "guest")?.lastSeenAtMs)
+      .toBe(2_000);
+    expect(room.revision).toBe(2);
+    expect(storage.setAlarm).toHaveBeenCalled();
+  });
 
   it("preserves the host takeover deadline when a guest sends a clock ping", async () => {
     vi.useFakeTimers();
