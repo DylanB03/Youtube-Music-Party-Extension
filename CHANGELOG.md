@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.1.11] - 2026-09-15
+
+### Fixed
+
+- Fixed guest playback recovery during buffering, overlapping track changes,
+  and delayed player commands; rejoin failures now return actionable errors.
+- Verify loaded player identity and readiness before accepting a track or
+  acknowledging synchronized playback preparation.
+- Prevent stale session restoration, command retries after leaving, and
+  revision regressions after reconnecting.
+- Keep idle connections alive and correct host takeover deadlines, including
+  closing sockets and offline host successors.
+- Fix room-expiration races, duplicate queue reorder entries, invalid room
+  creation requests, and unintended queue skips after seeking backward.
+- Replace KV request counters with native Cloudflare rate-limit bindings.
+
+### Changed
+
+- Include the updated extension icons, store artwork, screenshots, and listing.
+
 ## [0.1.10] - 2026-07-29
 
 ### Added
