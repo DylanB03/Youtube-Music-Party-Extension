@@ -21,7 +21,9 @@ export function shouldPauseForPlaybackApplication(
 export async function ensureMediaPlaying(
   media: HTMLMediaElement,
   timeoutMs = MEDIA_PLAY_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<void> {
+  signal?.throwIfAborted();
   const isPlaying = () =>
     !media.paused && !media.seeking && !media.ended && !media.error &&
     media.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA;
@@ -29,6 +31,7 @@ export async function ensureMediaPlaying(
 
   await new Promise<void>((resolve, reject) => {
     let settled = false;
+    let requestedPlay = false;
     const finish = (error?: unknown) => {
       if (settled) return;
       settled = true;
@@ -36,7 +39,12 @@ export async function ensureMediaPlaying(
       globalThis.clearInterval(poll);
       media.removeEventListener("playing", checkPlaying);
       media.removeEventListener("error", onError);
+      signal?.removeEventListener("abort", onAbort);
       if (error) {
+        // Rejecting our wrapper alone leaves a native play promise pending.
+        // Pause only an unfinished start owned by this command, never music
+        // which was already playing when the command arrived.
+        if (requestedPlay && !isPlaying()) media.pause();
         reject(error);
       } else {
         resolve();
@@ -46,6 +54,7 @@ export async function ensureMediaPlaying(
       if (isPlaying()) finish();
     };
     const onError = () => finish(new Error("YouTube Music could not play this song."));
+    const onAbort = () => finish(signal!.reason);
     const poll = globalThis.setInterval(checkPlaying, 50);
     const timeout = globalThis.setTimeout(() => {
       if (isPlaying()) {
@@ -57,7 +66,9 @@ export async function ensureMediaPlaying(
 
     media.addEventListener("playing", checkPlaying);
     media.addEventListener("error", onError, { once: true });
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
+      requestedPlay = true;
       void media.play().then(
         checkPlaying,
         (error) => finish(error),

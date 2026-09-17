@@ -318,11 +318,17 @@ export type ExtensionRequest =
   | {
       type: "content.applyPlayback";
       playback: PartyPlaybackState;
+      commandId?: string;
     }
   | {
       type: "content.adjustPlaybackRate";
       playbackRate: number;
       durationMs: number;
+      commandId?: string;
+    }
+  | {
+      type: "content.cancelPlayback";
+      commandId: string;
     }
   | {
       type: "content.getContextSong";

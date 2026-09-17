@@ -93,6 +93,53 @@ function canonicalPlayback(): PartyPlaybackState {
 }
 
 describe("PlaybackSynchronizer application verification", () => {
+  it("does not supersede an application with a rate correction based on an older read", async () => {
+    const tabs = new VerificationTabs();
+    const session = activeSession(canonicalPlayback());
+    let releaseRead!: (value: LocalPlaybackState) => void;
+    vi.spyOn(tabs, "getPlayback").mockImplementationOnce(() => new Promise((resolve) => { releaseRead = resolve; }));
+    let releaseApply!: () => void;
+    const originalApply = tabs.applyPlayback.bind(tabs);
+    vi.spyOn(tabs, "applyPlayback").mockImplementationOnce(async (playback) => {
+      await new Promise<void>((resolve) => { releaseApply = resolve; });
+      return originalApply(playback);
+    });
+    const synchronizer = new PlaybackSynchronizer(tabs);
+    const reconciling = synchronizer.reconcile(session);
+    const applying = synchronizer.apply(session);
+    releaseRead({ track: session.state!.playback.track, positionSeconds: 0.3, paused: false, buffering: false });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(tabs.rateAdjustments).toEqual([]);
+    releaseApply();
+    expect(await applying).toBe("applied");
+    expect(await reconciling).toBe("applied");
+  });
+
+  it("aborts the dispatched command and drains it before reset completes", async () => {
+    const tabs = new VerificationTabs();
+    let signalSeen: AbortSignal | undefined;
+    let acknowledge!: () => void;
+    vi.spyOn(tabs, "applyPlayback").mockImplementation((_playback, ...args: unknown[]) => {
+      signalSeen = args[1] as AbortSignal;
+      return new Promise<"applied">((_resolve, reject) => {
+        signalSeen!.addEventListener("abort", () => { acknowledge = () => reject(signalSeen!.reason); }, { once: true });
+      });
+    });
+    const synchronizer = new PlaybackSynchronizer(tabs);
+    const applying = synchronizer.apply(activeSession(canonicalPlayback()), 7);
+    const resetting = synchronizer.reset();
+    expect(signalSeen!.aborted).toBe(true);
+    let drained = false;
+    void resetting.then(() => { drained = true; });
+    await Promise.resolve();
+    expect(drained).toBe(false);
+    acknowledge();
+    await resetting;
+    expect(await applying).toBe("deferred");
+    expect(tabs.local.track?.videoId).toBe("wrong-track");
+  });
+
   it("does not retry an old-room command after the session is reset", async () => {
     const tabs = new VerificationTabs();
     tabs.positionOffsetSeconds = 1;

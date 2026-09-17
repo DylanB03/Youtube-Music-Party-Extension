@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { emptyPlayback, defaultPermissions, type PartyRoomState } from "@ytm-party/shared";
 import { PartyRoom } from "./party-room";
-import { createRoomAuth } from "./domain/room-auth";
-import type { Env } from "./types";
+import { createRoomAuth, issueConnectionTicket } from "./domain/room-auth";
+import type { Env, RoomAuth } from "./types";
 
 function harness(socketReadyState: number = WebSocket.OPEN) {
   const room: PartyRoomState = {
@@ -35,6 +35,24 @@ function harness(socketReadyState: number = WebSocket.OPEN) {
 
 describe("room lifecycle orchestration", () => {
   afterEach(() => { vi.useRealTimers(); });
+
+  it("rejects a reconnect ticket issued just before participant retention expires", async () => {
+    vi.useFakeTimers();
+    const { object, room, saved } = harness(WebSocket.CLOSED);
+    room.expiresAtMs = 1_000_000;
+    const auth = saved.get("roomAuth") as RoomAuth;
+    auth.participantTokens.guest = "synthetic-guest";
+    const guest = room.participants.find((participant) => participant.participantId === "guest")!;
+    const { ticket } = issueConnectionTicket(auth, guest, 296_000, 30_000);
+    vi.setSystemTime(301_000);
+    await object.alarm();
+    expect(room.participants.some((participant) => participant.participantId === "guest")).toBe(false);
+    const response = await object.fetch(new Request(`https://room.local/connect?ticket=${ticket}`, {
+      headers: { Upgrade: "websocket" },
+    }));
+    expect(response.status).toBe(401);
+    expect(room.participants.some((participant) => participant.participantId === "guest")).toBe(false);
+  });
 
   it("completes the WebSocket close handshake before loading room state", async () => {
     vi.useFakeTimers();

@@ -1,32 +1,66 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-describe("page player identity", () => {
+describe("YouTube Music page player bridge", () => {
   beforeEach(() => {
     vi.resetModules();
     vi.stubGlobal("window", Object.assign(new EventTarget(), {
-      setTimeout,
-      clearTimeout,
+      setTimeout, clearTimeout,
     }));
-    vi.stubGlobal("location", { href: "https://music.youtube.com/watch?v=requested" });
+    vi.stubGlobal("location", { href: "https://music.youtube.com/watch?v=url-only" });
   });
-
   afterEach(() => { vi.unstubAllGlobals(); });
 
-  it("does not treat the requested URL as a verified loaded player", async () => {
-    vi.stubGlobal("document", { querySelector: () => ({}) });
-    const bridge = await import("./page-bridge");
-    bridge.installPageBridgeListener();
-    expect(await bridge.getPagePlayerVideoId()).toBeNull();
-    // The metadata-only path can still display a URL-derived placeholder.
-    expect(await bridge.getPagePlayerTrack()).toMatchObject({ videoId: "requested" });
+  async function bridge(moviePlayer: object | null, legacyApi?: object) {
+    const media = { pause: vi.fn() };
+    vi.stubGlobal("document", {
+      querySelector(selector: string) {
+        if (selector === "#movie_player") return moviePlayer;
+        if (selector === "ytmusic-app") return { playerApi: legacyApi };
+        if (selector === "video") return media;
+        return null;
+      },
+    });
+    const module = await import("./page-bridge");
+    module.installPageBridgeListener();
+    return { ...module, media };
+  }
+
+  it("reads verified metadata from the actual movie player without an app.playerApi", async () => {
+    const player = {
+      videoId: "playing-song",
+      getVideoData() { return { video_id: this.videoId, title: "Playing song" }; },
+    };
+    const api = await bridge(player);
+    expect(await api.getPagePlayerVideoId()).toBe("playing-song");
+    expect(await api.getPagePlayerTrack()).toMatchObject({ videoId: "playing-song", title: "Playing song" });
   });
 
-  it("uses actual player identity when it disagrees with the requested URL", async () => {
-    vi.stubGlobal("document", {
-      querySelector: () => ({ playerApi: { getVideoData: () => ({ video_id: "playing" }) } }),
-    });
-    const bridge = await import("./page-bridge");
-    bridge.installPageBridgeListener();
-    expect(await bridge.getPagePlayerVideoId()).toBe("playing");
+  it("prefers the active movie player over stale app-level metadata", async () => {
+    const api = await bridge(
+      { getPlayerResponse: () => ({ videoDetails: { videoId: "actual-song" } }) },
+      { getVideoData: () => ({ video_id: "stale-song" }) },
+    );
+    expect(await api.getPagePlayerVideoId()).toBe("actual-song");
+  });
+
+  it("retains the legacy API fallback when the movie player is not available", async () => {
+    const api = await bridge(null, { getVideoData: () => ({ video_id: "legacy-song" }) });
+    expect(await api.getPagePlayerVideoId()).toBe("legacy-song");
+  });
+
+  it("does not use the watch URL as verified player evidence", async () => {
+    const api = await bridge({ getVideoData: () => ({}) });
+    expect(await api.getPagePlayerVideoId()).toBeNull();
+    // Metadata may display the URL as a placeholder, but loading cannot
+    // accept that placeholder as evidence that the player changed songs.
+    expect(await api.getPagePlayerTrack()).toMatchObject({ videoId: "url-only" });
+  });
+
+  it("pauses through the active player as well as the media element", async () => {
+    const pauseVideo = vi.fn();
+    const api = await bridge({ getVideoData: () => ({ video_id: "playing-song" }), pauseVideo });
+    await api.pausePagePlayer();
+    expect(pauseVideo).toHaveBeenCalledTimes(1);
+    expect(api.media.pause).toHaveBeenCalledTimes(1);
   });
 });

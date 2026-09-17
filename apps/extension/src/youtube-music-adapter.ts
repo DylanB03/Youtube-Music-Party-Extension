@@ -9,6 +9,7 @@ import {
   DRIFT_IGNORE_SECONDS,
 } from "@ytm-party/shared";
 import type { PlaybackApplicationResult } from "./playback-application";
+import { delay } from "./youtube-music/cancellation";
 import { loadTrack, waitForMedia } from "./youtube-music/navigation";
 import {
   ensureMediaPlaying,
@@ -44,42 +45,47 @@ const MEDIA_SEEK_TIMEOUT_MS = 2_000;
 
 export async function applyPlayback(
   playback: PartyPlaybackState,
+  signal?: AbortSignal,
 ): Promise<PlaybackApplicationResult> {
+  signal?.throwIfAborted();
   activePlaybackApplications += 1;
   suppressLocalEventsUntilMs = Date.now() + 2500;
 
   try {
     resetPlaybackRate();
     if (!playback.track) {
-      await pauseLocalPlayback();
+      await pauseLocalPlayback(signal);
       return "applied";
     }
 
-    await loadTrack(playback.track.videoId);
+    await loadTrack(playback.track.videoId, signal);
 
-    const media = await waitForMedia();
+    const media = await waitForMedia(signal);
+    signal?.throwIfAborted();
     if (shouldPauseForPlaybackApplication(playback)) {
       media.pause();
     }
-    await waitForPlayableMedia(media);
+    await waitForPlayableMedia(media, signal);
     await seekMedia(
       media,
       currentPlaybackPositionSeconds(playback, Date.now()),
+      signal,
     );
     if (playback.paused) {
       return "applied";
     } else {
       const startDelayMs = playback.effectiveAtMs - Date.now();
       if (startDelayMs > 0) {
-        await delay(startDelayMs);
+        await delay(startDelayMs, signal);
       }
       if (Date.now() - playback.effectiveAtMs > DRIFT_IGNORE_SECONDS * 1_000) {
         await seekMedia(
           media,
           currentPlaybackPositionSeconds(playback, Date.now()),
+          signal,
         );
       }
-      await ensureMediaPlaying(media);
+      await ensureMediaPlaying(media, undefined, signal);
     }
     return "applied";
   } finally {
@@ -91,8 +97,10 @@ export async function applyPlayback(
 export async function adjustPlaybackRate(
   playbackRate: number,
   durationMs: number,
+  signal?: AbortSignal,
 ): Promise<void> {
-  const media = await waitForMedia();
+  const media = await waitForMedia(signal);
+  signal?.throwIfAborted();
   resetPlaybackRate();
   const safeRate = Math.max(0.9, Math.min(1.1, playbackRate));
   media.preservesPitch = true;
@@ -276,31 +284,32 @@ function resetPlaybackRate(): void {
   if (media && media.playbackRate !== 1) media.playbackRate = 1;
 }
 
-async function waitForPlayableMedia(media: HTMLMediaElement): Promise<void> {
+async function waitForPlayableMedia(media: HTMLMediaElement, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
   if (media.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) return;
   await new Promise<void>((resolve, reject) => {
     let settled = false;
-    const finish = () => {
+    const finish = (error?: unknown) => {
       if (settled) return;
       settled = true;
       window.clearInterval(poll);
       window.clearTimeout(timeout);
       media.removeEventListener("canplay", onCanPlay);
-      resolve();
+      signal?.removeEventListener("abort", onAbort);
+      if (error) reject(error);
+      else resolve();
     };
     const checkReadyState = () => {
       if (media.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) finish();
     };
     const onCanPlay = () => finish();
+    const onAbort = () => finish(signal!.reason);
     const poll = window.setInterval(checkReadyState, 50);
     const timeout = window.setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      window.clearInterval(poll);
-      media.removeEventListener("canplay", onCanPlay);
-      reject(new Error("Timed out waiting for media canplay."));
+      finish(new Error("Timed out waiting for media canplay."));
     }, MEDIA_READY_TIMEOUT_MS);
     media.addEventListener("canplay", onCanPlay, { once: true });
+    signal?.addEventListener("abort", onAbort, { once: true });
     checkReadyState();
   });
 }
@@ -308,21 +317,27 @@ async function waitForPlayableMedia(media: HTMLMediaElement): Promise<void> {
 async function seekMedia(
   media: HTMLMediaElement,
   positionSeconds: number,
+  signal?: AbortSignal,
 ): Promise<void> {
+  signal?.throwIfAborted();
   const target = Math.max(0, positionSeconds);
   if (Math.abs(media.currentTime - target) <= 0.02 && !media.seeking) return;
 
   await new Promise<void>((resolve, reject) => {
-    const finish = () => {
+    const finish = (error?: unknown) => {
       window.clearTimeout(timeout);
-      media.removeEventListener("seeked", finish);
-      resolve();
+      media.removeEventListener("seeked", onSeeked);
+      signal?.removeEventListener("abort", onAbort);
+      if (error) reject(error);
+      else resolve();
     };
+    const onSeeked = () => finish();
+    const onAbort = () => finish(signal!.reason);
     const timeout = window.setTimeout(() => {
-      media.removeEventListener("seeked", finish);
-      reject(new Error("Timed out waiting for media seeked."));
+      finish(new Error("Timed out waiting for media seeked."));
     }, MEDIA_SEEK_TIMEOUT_MS);
-    media.addEventListener("seeked", finish, { once: true });
+    media.addEventListener("seeked", onSeeked, { once: true });
+    signal?.addEventListener("abort", onAbort, { once: true });
     media.currentTime = target;
     queueMicrotask(() => {
       if (!media.seeking && Math.abs(media.currentTime - target) <= 0.02) {
@@ -332,16 +347,11 @@ async function seekMedia(
   });
 }
 
-async function delay(durationMs: number): Promise<void> {
-  await new Promise<void>((resolve) => {
-    window.setTimeout(resolve, durationMs);
-  });
-}
-
-async function pauseLocalPlayback(): Promise<void> {
+async function pauseLocalPlayback(signal?: AbortSignal): Promise<void> {
   try {
-    await pausePagePlayer();
+    await pausePagePlayer(signal);
   } catch {
+    signal?.throwIfAborted();
     findMediaElement()?.pause();
   }
 }

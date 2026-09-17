@@ -1,6 +1,7 @@
 import { defineContentScript } from "wxt/utils/define-content-script";
 import type { ExtensionRequest } from "@ytm-party/shared";
 import { browser } from "../src/browser";
+import { cancelPlaybackCommand, runPlaybackCommand } from "../src/playback-commands";
 import {
   adjustPlaybackRate,
   applyPlayback,
@@ -75,6 +76,7 @@ type ContentCommand = Extract<
       | "content.getPlayback"
       | "content.applyPlayback"
       | "content.adjustPlaybackRate"
+      | "content.cancelPlayback"
       | "content.getContextSong"
       | "content.getDiagnostics";
   }
@@ -85,6 +87,7 @@ function isContentCommand(message: ExtensionRequest): message is ContentCommand 
     message.type === "content.getPlayback" ||
     message.type === "content.applyPlayback" ||
     message.type === "content.adjustPlaybackRate" ||
+    message.type === "content.cancelPlayback" ||
     message.type === "content.getContextSong" ||
     message.type === "content.getDiagnostics"
   );
@@ -96,10 +99,14 @@ async function handleMessage(message: ContentCommand): Promise<unknown> {
       return getPlaybackState();
 
     case "content.applyPlayback":
-      return applyPlayback(message.playback);
+      return runPlaybackCommand(message.commandId, (signal) => applyPlayback(message.playback, signal));
 
     case "content.adjustPlaybackRate":
-      return adjustPlaybackRate(message.playbackRate, message.durationMs);
+      return runPlaybackCommand(message.commandId, (signal) => adjustPlaybackRate(message.playbackRate, message.durationMs, signal));
+
+    case "content.cancelPlayback":
+      cancelPlaybackCommand(message.commandId);
+      return null;
 
     case "content.getContextSong":
       return trackSelection.take();

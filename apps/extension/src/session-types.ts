@@ -28,6 +28,7 @@ export type MutationMessage = Extract<ClientMessage, { operationId: string }>;
 export type OperationResult = Extract<ServerMessage, { type: "operation.result" }>;
 
 export type StoredSession = {
+  partyTabId?: number | null;
   roomId: string;
   participantId: string;
   participantToken: string;

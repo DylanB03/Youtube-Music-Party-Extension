@@ -26,6 +26,7 @@ export class PartyApi {
   ): Promise<CreateRoomResponse> {
     const response = await fetch(apiUrl("/rooms"), {
       method: "POST",
+      signal: AbortSignal.timeout(CONNECTION_REQUEST_TIMEOUT_MS),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ displayName, initialPlayback }),
     });
@@ -41,6 +42,7 @@ export class PartyApi {
   async joinRoom(inviteCode: string, displayName: string): Promise<JoinRoomResponse> {
     const response = await fetch(apiUrl("/rooms/join"), {
       method: "POST",
+      signal: AbortSignal.timeout(CONNECTION_REQUEST_TIMEOUT_MS),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ inviteCode, displayName }),
     });

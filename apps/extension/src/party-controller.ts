@@ -57,14 +57,16 @@ type TabGatewayPort = {
   applyPlayback(
     playback: PartyPlaybackState,
     tabId?: number,
+    signal?: AbortSignal,
   ): Promise<PlaybackApplicationResult>;
   adjustPlaybackRate(
     playbackRate: number,
     durationMs: number,
     tabId?: number,
+    signal?: AbortSignal,
   ): Promise<void>;
   getContextSong(tabId?: number): Promise<Track | null>;
-  resolveActivePartyTabId(): Promise<number | null>;
+  resolvePartyTabId(preferredTabId?: number): Promise<number | null>;
 };
 type ConnectionFactory = (credentials: StoredSession) => PartyConnection;
 type PendingAutoAdvance = {
@@ -117,13 +119,21 @@ export class PartyController {
     const generation = this.sessionGeneration;
     const saved = await this.storage.load();
     if (!saved || this.session || generation !== this.sessionGeneration) return;
-    await this.connect(saved);
+    const tabId = saved.partyTabId != null
+      ? await this.tabs.resolvePartyTabId(saved.partyTabId) : null;
+    if (this.session || generation !== this.sessionGeneration) return;
+    this.partyTabId = tabId;
+    await this.connect({
+      ...saved,
+      partyTabId: tabId,
+      localSyncStatus: tabId === null ? "ready_to_join" : saved.localSyncStatus,
+    });
   }
 
   async createParty(displayName: string): Promise<SessionView> {
     const generation = ++this.sessionGeneration;
     this.terminalError = undefined;
-    const tabId = await this.tabs.resolveActivePartyTabId();
+    const tabId = await this.tabs.resolvePartyTabId();
     if (generation !== this.sessionGeneration) return this.getView();
     this.partyTabId = tabId;
     const local = await this.tabs.getPlayback(this.partyTabId ?? undefined);
@@ -149,6 +159,7 @@ export class PartyController {
       participantToken: created.participantToken,
       displayName,
       localSyncStatus: "in_sync",
+      partyTabId: this.partyTabId,
     });
     return this.getView();
   }
@@ -156,7 +167,7 @@ export class PartyController {
   async joinParty(inviteCode: string, displayName: string): Promise<SessionView> {
     const generation = ++this.sessionGeneration;
     this.terminalError = undefined;
-    const tabId = await this.tabs.resolveActivePartyTabId();
+    const tabId = await this.tabs.resolvePartyTabId();
     if (generation !== this.sessionGeneration) return this.getView();
     this.partyTabId = tabId;
     const joined = await this.api.joinRoom(inviteCode, displayName);
@@ -174,6 +185,7 @@ export class PartyController {
       participantToken: joined.participantToken,
       displayName,
       localSyncStatus: "ready_to_join",
+      partyTabId: this.partyTabId,
     });
     return this.getView();
   }
@@ -193,20 +205,21 @@ export class PartyController {
           .catch(() => undefined)
       : null;
 
-    this.resetPlaybackRuntimeState();
+    const cancellation = this.resetPlaybackRuntimeState();
     this.session = null;
     session?.client.disconnect();
     this.terminalError = undefined;
     this.partyTabId = null;
     this.mutations.reset();
     this.publishState();
-    await this.storage.clear();
+    await Promise.all([this.storage.clear(), cancellation]);
     void remoteLeave;
     return this.getView();
   }
 
   async joinPlayback(): Promise<SessionView> {
     const session = this.requireSession();
+    if (!await this.bindPlaybackTab(session)) return this.getView();
     const result = await this.playback.apply(session, this.partyTabId ?? undefined);
     if (this.session !== session) return this.getView();
     this.reportPreparedPlaybackReady(session.state, result);
@@ -241,6 +254,7 @@ export class PartyController {
     if (session.state?.hostParticipantId !== session.participantId) {
       return this.joinPlayback();
     }
+    if (!await this.bindPlaybackTab(session)) return this.getView();
     if (!session.state?.queue.length) {
       session.lastError = "Add a song to the queue, then resume.";
       this.publishState();
@@ -538,6 +552,7 @@ export class PartyController {
       participantToken: session.participantToken,
       displayName: session.displayName,
       localSyncStatus: session.localSyncStatus,
+      partyTabId: this.partyTabId,
     });
     this.publishState();
   }
@@ -717,8 +732,8 @@ export class PartyController {
     this.externalNavTimer = null;
   }
 
-  private resetPlaybackRuntimeState(): void {
-    this.playback.reset();
+  private resetPlaybackRuntimeState(): Promise<void> {
+    const cancellation = this.playback.reset();
     this.cancelDeferredExternalNavigation();
     this.stopLocalDriftMonitor();
     this.lastAutoAdvanceKey = null;
@@ -733,6 +748,7 @@ export class PartyController {
     this.guestAdBreakActive = false;
     this.lastPlaybackReadyId = null;
     this.resetPlaybackFailures();
+    return cancellation;
   }
 
   private startLocalDriftMonitor(): void {
@@ -1071,23 +1087,37 @@ export class PartyController {
       participantToken: session.participantToken,
       displayName: session.displayName,
       localSyncStatus: status,
+      partyTabId: this.partyTabId,
     });
     this.publishState();
   }
 
-  private adoptPartyTab(tabId?: number): void {
-    if (this.session && tabId != null && this.partyTabId === null) {
-      this.partyTabId = tabId;
-    }
-  }
-
-  // Binds the first reporting YouTube Music tab as the party tab and ignores
-  // playback events from any other tab so a second open tab cannot hijack the
-  // shared session. Events without a tab id (e.g. unit tests) always match.
+  // Only an explicit playback action may replace a missing binding. An
+  // unrelated tab's progress event is not consent to take over that tab.
   private adoptOrMatchesPartyTab(tabId?: number): boolean {
     if (tabId == null) return true;
-    this.adoptPartyTab(tabId);
-    return this.partyTabId === null || this.partyTabId === tabId;
+    return this.partyTabId === tabId;
+  }
+
+  private async bindPlaybackTab(session: ActiveSession): Promise<boolean> {
+    let tabId = this.partyTabId !== null
+      ? await this.tabs.resolvePartyTabId(this.partyTabId) : null;
+    if (this.session !== session) return false;
+    if (tabId === null) tabId = await this.tabs.resolvePartyTabId();
+    if (this.session !== session) return false;
+    if (tabId === null) throw new Error("Open YouTube Music, then Rejoin playback.");
+    if (tabId !== this.partyTabId) await this.playback.reset();
+    if (this.session !== session) return false;
+    this.partyTabId = tabId;
+    await this.storage.save({
+      roomId: session.roomId,
+      participantId: session.participantId,
+      participantToken: session.participantToken,
+      displayName: session.displayName,
+      localSyncStatus: session.localSyncStatus,
+      partyTabId: tabId,
+    });
+    return this.session === session;
   }
 
   private requireSession(): ActiveSession {

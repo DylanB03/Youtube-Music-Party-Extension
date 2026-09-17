@@ -20,11 +20,13 @@ type PlaybackTabPort = {
   applyPlayback(
     playback: PartyPlaybackState,
     tabId?: number,
+    signal?: AbortSignal,
   ): Promise<PlaybackApplicationResult>;
   adjustPlaybackRate(
     playbackRate: number,
     durationMs: number,
     tabId?: number,
+    signal?: AbortSignal,
   ): Promise<void>;
 };
 
@@ -39,6 +41,8 @@ export type PlaybackSyncResult =
 
 export class PlaybackSynchronizer {
   private generation = 0;
+  private cancellation = new AbortController();
+  private readonly pendingWork = new Set<Promise<unknown>>();
   private applicationInFlight: {
     session: ActiveSession;
     key: string;
@@ -47,8 +51,11 @@ export class PlaybackSynchronizer {
 
   constructor(private readonly tabs: PlaybackTabPort) {}
 
-  reset(): void {
+  reset(): Promise<void> {
     this.generation += 1;
+    this.cancellation.abort();
+    this.cancellation = new AbortController();
+    return Promise.allSettled([...this.pendingWork]).then(() => undefined);
   }
 
   decideGuestAction(
@@ -69,6 +76,7 @@ export class PlaybackSynchronizer {
     if (!canonical) return "unchanged";
     if (this.applicationInFlight) return this.apply(session, tabId);
     const generation = this.generation;
+    const signal = this.cancellation.signal;
     let local: LocalPlaybackState;
     try {
       local = await this.tabs.getPlayback(tabId);
@@ -79,6 +87,9 @@ export class PlaybackSynchronizer {
     if (playbackKey(canonical) !== playbackKey(session.state!.playback)) {
       return this.reconcile(session, tabId);
     }
+    // Another reconciliation can start an application while this read is in
+    // flight. Do not let a stale rate correction supersede that application.
+    if (this.applicationInFlight) return this.apply(session, tabId);
     if (local.interruption === "advertisement") return "deferred";
     if (local.interruption === "unavailable") return "track_unavailable";
     if (
@@ -95,8 +106,7 @@ export class PlaybackSynchronizer {
     const nowMs = Date.now() + session.client.clockOffsetMs;
     if (!canonicalPlaybackNeedsApplication(local, canonical, nowMs)) {
       if (local.playbackRate && Math.abs(local.playbackRate - 1) > 0.001) {
-        await this.tabs.adjustPlaybackRate(1, 0, tabId);
-        return "correcting";
+        return this.adjustRate(1, 0, tabId, signal);
       }
       return "unchanged";
     }
@@ -123,8 +133,7 @@ export class PlaybackSynchronizer {
             ((Math.abs(driftSeconds) - 0.03) / rateDelta) * 1_000,
           ),
         );
-        await this.tabs.adjustPlaybackRate(playbackRate, durationMs, tabId);
-        return "correcting";
+        return this.adjustRate(playbackRate, durationMs, tabId, signal);
       }
     }
     return this.apply(session, tabId);
@@ -151,6 +160,7 @@ export class PlaybackSynchronizer {
       session.client.clockOffsetMs,
       generation,
       tabId,
+      this.cancellation.signal,
     );
     this.applicationInFlight = { session, key, promise };
     let result: PlaybackSyncResult;
@@ -173,6 +183,7 @@ export class PlaybackSynchronizer {
     clockOffsetMs: number,
     generation: number,
     tabId?: number,
+    signal?: AbortSignal,
   ): Promise<PlaybackSyncResult> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const playback: PartyPlaybackState = {
@@ -181,7 +192,7 @@ export class PlaybackSynchronizer {
       };
       let applicationResult: PlaybackApplicationResult | null = null;
       try {
-        applicationResult = await this.tabs.applyPlayback(playback, tabId);
+        applicationResult = await this.trackWork(this.tabs.applyPlayback(playback, tabId, signal));
       } catch {
         // A page command can throw after YouTube Music has already accepted it.
         // Read the actual player state before declaring the track unavailable.
@@ -226,5 +237,21 @@ export class PlaybackSynchronizer {
       Date.now(),
       DRIFT_APPLY_TOLERANCE_SECONDS,
     );
+  }
+
+  private trackWork<T>(promise: Promise<T>): Promise<T> {
+    this.pendingWork.add(promise);
+    const remove = () => { this.pendingWork.delete(promise); };
+    void promise.then(remove, remove);
+    return promise;
+  }
+
+  private async adjustRate(rate: number, durationMs: number, tabId: number | undefined, signal: AbortSignal): Promise<PlaybackSyncResult> {
+    try {
+      await this.trackWork(this.tabs.adjustPlaybackRate(rate, durationMs, tabId, signal));
+      return signal.aborted ? "deferred" : "correcting";
+    } catch {
+      return signal.aborted ? "deferred" : "track_unavailable";
+    }
   }
 }

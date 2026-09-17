@@ -47,7 +47,7 @@ export function consumeConnectionTicket(
 ): ConnectionTicket | null {
   const details = auth.connectionTickets[ticket];
   delete auth.connectionTickets[ticket];
-  if (!details || details.expiresAtMs < nowMs) return null;
+  if (!details || details.expiresAtMs <= nowMs || !auth.participantTokens[details.participantId]) return null;
   return details;
 }
 
@@ -71,8 +71,12 @@ export function removeOrphanedParticipantTokens(
 ): void {
   for (const participantId of Object.keys(auth.participantTokens)) {
     if (!activeParticipantIds.has(participantId)) {
-      delete auth.participantTokens[participantId];
+      removeParticipantAuth(auth, participantId);
     }
+  }
+  // Also remove tickets orphaned before this cleanup policy was deployed.
+  for (const [ticket, details] of Object.entries(auth.connectionTickets)) {
+    if (!activeParticipantIds.has(details.participantId)) delete auth.connectionTickets[ticket];
   }
 }
 

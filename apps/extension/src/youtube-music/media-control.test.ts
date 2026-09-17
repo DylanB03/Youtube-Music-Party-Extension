@@ -77,6 +77,7 @@ describe("YouTube Music media control", () => {
       const media = {
         paused: true,
         play: () => new Promise<void>(() => undefined),
+        pause: vi.fn(),
         addEventListener: vi.fn(),
         removeEventListener: vi.fn(),
       } as unknown as HTMLMediaElement;
@@ -88,8 +89,40 @@ describe("YouTube Music media control", () => {
       await vi.advanceTimersByTimeAsync(250);
 
       await expectation;
+      expect(media.pause).toHaveBeenCalledOnce();
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("cancels a pending native play and clears its waits immediately", async () => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      let complete!: () => void;
+      const media = Object.assign(new EventTarget(), {
+        paused: true, readyState: 3, seeking: false,
+        play: vi.fn(() => new Promise<void>((resolve) => { complete = resolve; })),
+        pause: vi.fn(),
+      });
+      const playing = ensureMediaPlaying(media as unknown as HTMLMediaElement, 8_000, controller.signal);
+      const rejected = expect(playing).rejects.toMatchObject({ name: "AbortError" });
+      controller.abort();
+      await rejected;
+      expect(media.pause).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+      complete();
+      await Promise.resolve();
+      expect(media.play).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("does not pause already-playing media when cancellation arrives", async () => {
+    const controller = new AbortController();
+    const media = { paused: false, readyState: 3, play: vi.fn(), pause: vi.fn() } as unknown as HTMLMediaElement;
+    await ensureMediaPlaying(media, 8_000, controller.signal);
+    controller.abort();
+    expect(media.play).not.toHaveBeenCalled();
+    expect(media.pause).not.toHaveBeenCalled();
   });
 });

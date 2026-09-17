@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.1.12] - 2026-09-17
+
+### Fixed
+
+- Read song identity from YouTube Music's active player so sync corrections do
+  not unnecessarily reopen already-playing songs when the app-level API is absent.
+- Load party tracks through one verified native navigation, without radio-link
+  clicks or overlapping player loads; wait through temporary identity gaps.
+- Cancel pending player work when leaving or replacing a session, including
+  scheduled starts and stalled media play attempts, without pausing ordinary playback.
+- Keep playback commands and host controls bound to the same YouTube Music tab;
+  preserve that binding across worker restarts and rebind on explicit Rejoin.
+- Bound create/join requests so stalled requests return control for retry.
+- Revoke outstanding connection tickets when inactive participants are removed,
+  preventing reconnects with credentials that are no longer valid.
+
 ## [0.1.11] - 2026-09-15
 
 ### Fixed

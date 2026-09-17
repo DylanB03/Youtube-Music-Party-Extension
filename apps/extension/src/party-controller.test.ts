@@ -91,7 +91,7 @@ class FakeStorage {
   saved: StoredSession | null;
 
   constructor(saved: StoredSession | null) {
-    this.saved = saved;
+    this.saved = saved ? { partyTabId: 7, ...saved } : null;
   }
 
   async load(): Promise<StoredSession | null> {
@@ -114,7 +114,7 @@ class FakeTabs {
   failAfterApply = false;
   positionOffsetSeconds = 0;
   applicationResult: "applied" | "navigating" = "applied";
-  activePartyTabId: number | null = null;
+  activePartyTabId: number | null = 7;
   playback: LocalPlaybackState = {
     track: { videoId: "old-track" },
     paused: true,
@@ -157,8 +157,8 @@ class FakeTabs {
     return null;
   }
 
-  async resolveActivePartyTabId(): Promise<number | null> {
-    return this.activePartyTabId;
+  async resolvePartyTabId(preferredTabId?: number): Promise<number | null> {
+    return preferredTabId ?? this.activePartyTabId;
   }
 }
 

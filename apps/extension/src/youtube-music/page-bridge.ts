@@ -33,8 +33,8 @@ type PageBridgeResponse<T> = {
 
 let bridgeInstalled = false;
 
-export async function getPagePlayerVideoId(): Promise<string | null> {
-  return sendPageCommand<string | null>({ type: "getVideoId" });
+export async function getPagePlayerVideoId(signal?: AbortSignal): Promise<string | null> {
+  return sendPageCommand<string | null>({ type: "getVideoId" }, signal);
 }
 
 export async function getPagePlayerTrack(): Promise<Track | null> {
@@ -45,24 +45,24 @@ export async function loadPagePlayerVideo(videoId: string): Promise<void> {
   await sendPageCommand<null>({ type: "loadVideoById", videoId });
 }
 
-export async function pausePagePlayer(): Promise<void> {
-  await sendPageCommand<null>({ type: "pause" });
+export async function pausePagePlayer(signal?: AbortSignal): Promise<void> {
+  await sendPageCommand<null>({ type: "pause" }, signal);
 }
 
-async function sendPageCommand<T>(command: PageBridgeCommand): Promise<T> {
+async function sendPageCommand<T>(command: PageBridgeCommand, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
   const id = crypto.randomUUID();
 
   return new Promise<T>((resolve, reject) => {
     const timeout = window.setTimeout(() => {
-      window.removeEventListener(PAGE_BRIDGE_RESPONSE_EVENT, onResponse);
+      cleanup();
       reject(new Error("Timed out waiting for YouTube Music page bridge."));
     }, REQUEST_TIMEOUT_MS);
 
     const onResponse = (event: Event) => {
       const response = (event as CustomEvent<PageBridgeResponse<T>>).detail;
       if (!response || response.id !== id) return;
-      window.clearTimeout(timeout);
-      window.removeEventListener(PAGE_BRIDGE_RESPONSE_EVENT, onResponse);
+      cleanup();
       if (response.ok) {
         resolve(response.data as T);
       } else {
@@ -70,7 +70,18 @@ async function sendPageCommand<T>(command: PageBridgeCommand): Promise<T> {
       }
     };
 
+    const cleanup = () => {
+      window.clearTimeout(timeout);
+      window.removeEventListener(PAGE_BRIDGE_RESPONSE_EVENT, onResponse);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(signal!.reason);
+    };
+
     window.addEventListener(PAGE_BRIDGE_RESPONSE_EVENT, onResponse);
+    signal?.addEventListener("abort", onAbort, { once: true });
     window.dispatchEvent(
       new CustomEvent(PAGE_BRIDGE_REQUEST_EVENT, {
         detail: { id, command },
@@ -83,20 +94,24 @@ export function installPageBridgeListener(): void {
   if (bridgeInstalled) return;
   bridgeInstalled = true;
 
-  type PageApp = HTMLElement & {
-    playerApi?: {
-      getVideoData?: () => PagePlayerVideoData;
-      getPlayerResponse?: () => PagePlayerResponse;
-      loadVideoById?: (videoId: string) => void;
-      pauseVideo?: () => void;
-    };
+  type PlayerApi = {
+    getVideoData?: () => PagePlayerVideoData;
+    getPlayerResponse?: () => PagePlayerResponse;
+    loadVideoById?: (videoId: string) => void;
+    pauseVideo?: () => void;
   };
 
-  const getApp = (): PageApp | null => document.querySelector("ytmusic-app");
+  const getPlayerApi = (): PlayerApi | undefined => {
+    // Current YouTube Music exposes its API on the actual HTML5 player, not
+    // necessarily on ytmusic-app. Prefer it over a stale app-level reference.
+    const player = document.querySelector<HTMLElement & PlayerApi>("#movie_player");
+    if (player?.getVideoData || player?.getPlayerResponse) return player;
+    return document.querySelector<HTMLElement & { playerApi?: PlayerApi }>("ytmusic-app")?.playerApi;
+  };
   const getTrack = (allowUrlFallback = true): Track | null => {
-    const app = getApp();
-    const videoData = app?.playerApi?.getVideoData?.();
-    const playerResponse = app?.playerApi?.getPlayerResponse?.();
+    const player = getPlayerApi();
+    const videoData = player?.getVideoData?.();
+    const playerResponse = player?.getPlayerResponse?.();
     return resolvePagePlayerTrack(
       videoData,
       playerResponse,
@@ -138,17 +153,17 @@ export function installPageBridgeListener(): void {
       }
 
       if (command.type === "loadVideoById" && command.videoId) {
-        const app = getApp();
-        if (!app?.playerApi?.loadVideoById) {
+        const player = getPlayerApi();
+        if (!player?.loadVideoById) {
           throw new Error("YouTube Music player API is not ready.");
         }
-        app.playerApi.loadVideoById(command.videoId);
+        player.loadVideoById(command.videoId);
         respond(true, null);
         return;
       }
 
       if (command.type === "pause") {
-        getApp()?.playerApi?.pauseVideo?.();
+        getPlayerApi()?.pauseVideo?.();
         document.querySelector("video")?.pause();
         respond(true, null);
         return;

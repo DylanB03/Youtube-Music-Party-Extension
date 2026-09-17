@@ -231,6 +231,7 @@ test("loads the extension content script on YouTube Music", async () => {
       marker.dataset.partyNavigationMarker = "preserved";
       document.body.append(marker);
       document.body.append(document.createElement("video"));
+      document.querySelector("#movie_player")?.remove();
       const app =
         document.querySelector("ytmusic-app") ??
         document.body.appendChild(document.createElement("ytmusic-app"));
@@ -276,6 +277,13 @@ test("loads the extension content script on YouTube Music", async () => {
       Object.defineProperty(app, "playerApi", {
         configurable: true,
         value: playerApi,
+      });
+      document.addEventListener("yt-navigate", (event) => {
+        const videoId = (event as CustomEvent).detail.endpoint?.watchEndpoint?.videoId;
+        if (!videoId) return;
+        history.pushState({}, "", `/watch?v=${videoId}`);
+        // Native navigation, not the adapter, owns the player load.
+        window.setTimeout(() => playerApi.loadVideoById(videoId), 200);
       });
       history.pushState({}, "", "/watch?v=host-menu-test");
     });
