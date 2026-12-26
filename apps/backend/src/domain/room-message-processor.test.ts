@@ -235,4 +235,100 @@ describe("room message processor", () => {
     });
     expect(closedParticipants).toEqual(["host"]);
   });
+
+  it("scopes cached operation results per participant so guests cannot collide with host operationIds", async () => {
+    const room = createRoom();
+    const auth = createAuth();
+
+    const guestResult = await dispatch(room, auth, "guest", {
+      type: "queue.add",
+      operationId: "shared-op-id",
+      track: { videoId: "guest-song" },
+      expectedRevision: 7,
+    });
+    expect(guestResult.sent).toContainEqual({
+      type: "operation.result",
+      operationId: "shared-op-id",
+      accepted: true,
+      revision: 8,
+    });
+
+    const hostResult = await dispatch(room, auth, "host", {
+      type: "queue.add",
+      operationId: "shared-op-id",
+      track: { videoId: "host-song" },
+      expectedRevision: 8,
+    });
+    expect(hostResult.sent).toContainEqual({
+      type: "operation.result",
+      operationId: "shared-op-id",
+      accepted: true,
+      revision: 9,
+    });
+    expect(room.queue.map((item) => item.track.videoId)).toEqual([
+      "guest-song",
+      "host-song",
+    ]);
+  });
+
+  it("skips storage writes for no-op status updates and transient stale_revision rejections", async () => {
+    const room = createRoom();
+    const auth = createAuth();
+
+    const redundantStatus = await dispatch(room, auth, "guest", {
+      type: "participant.status",
+      syncStatus: "in_sync",
+    });
+    expect(redundantStatus.persists).toBe(0);
+    expect(redundantStatus.broadcasts).toBe(0);
+
+    const stale = await dispatch(room, auth, "host", {
+      type: "queue.add",
+      operationId: "stale-op",
+      track: { videoId: "x" },
+      expectedRevision: 1,
+    });
+    expect(stale.persists).toBe(0);
+    expect(stale.sent.some((m) => m.type === "room.snapshot")).toBe(true);
+  });
+
+  it("supports host kick and expires empty room on last participant.leave", async () => {
+    const room = createRoom();
+    const auth = createAuth();
+
+    const kicked = await dispatch(room, auth, "host", {
+      type: "participant.kick",
+      operationId: "kick-1",
+      targetParticipantId: "guest",
+      expectedRevision: 7,
+    });
+    expect(kicked.closedParticipants).toEqual(["guest"]);
+    expect(auth.participantTokens.guest).toBeUndefined();
+    expect(room.participants.map((p) => p.participantId)).toEqual(["host"]);
+
+    let emptied = false;
+    const socket = { close() {} } as unknown as WebSocket;
+    await processRoomMessage({
+      socket,
+      raw: JSON.stringify({
+        type: "participant.leave",
+        operationId: "final-leave",
+        expectedRevision: 8,
+      }),
+      session: session("host"),
+      room,
+      auth,
+      limits,
+      send: () => undefined,
+      persist: async () => undefined,
+      broadcast: () => undefined,
+      connectedParticipantIds: () => new Set(["host"]),
+      closeParticipant: () => undefined,
+      onRoomEmpty: async () => {
+        emptied = true;
+      },
+      now: () => 6_000,
+    });
+    expect(emptied).toBe(true);
+  });
 });

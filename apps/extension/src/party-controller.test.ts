@@ -1986,4 +1986,147 @@ describe("party controller orchestration", () => {
       lastError: undefined,
     });
   });
+
+  it("reconciles a preparation release that arrives while hostResumeInFlight is still settling", async () => {
+    const { controller, connection, tabs } = await createHostController();
+    const initial = roomState();
+    initial.playback = {
+      track: null,
+      paused: true,
+      positionSeconds: 0,
+      effectiveAtMs: Date.now(),
+    };
+    initial.queue = [
+      {
+        id: "q1",
+        track: { videoId: "resumed-track", title: "Resumed" },
+        addedByParticipantId: "host",
+        addedAtMs: Date.now(),
+      },
+    ];
+    connection.emitSnapshot(initial);
+    await flushControllerWork();
+
+    // Put host in ready_to_resume state.
+    const preparedSnapshot: PartyRoomState = {
+      ...initial,
+      revision: 3,
+      queue: [],
+      playback: {
+        track: { videoId: "resumed-track", title: "Resumed" },
+        paused: true,
+        positionSeconds: 0,
+        effectiveAtMs: Date.now(),
+        playbackId: "prep-resume",
+      },
+      playbackPreparation: {
+        playbackId: "prep-resume",
+        deadlineAtMs: Date.now() + 8_000,
+        eligibleParticipantIds: ["host"],
+        readyParticipantIds: [],
+      },
+    };
+    const releasedSnapshot: PartyRoomState = {
+      ...preparedSnapshot,
+      revision: 4,
+      playback: {
+        ...preparedSnapshot.playback,
+        paused: false,
+        effectiveAtMs: Date.now() + 1_000,
+      },
+      playbackPreparation: undefined,
+    };
+
+    // Simulate the server releasing playback the moment playback.ready is sent
+    // (while resumePlayback is still awaiting setLocalSyncStatus/storage.save).
+    const originalSend = connection.send.bind(connection);
+    connection.send = (message) => {
+      originalSend(message);
+      if (message.type === "playback.ready" && message.playbackId === "prep-resume") {
+        connection.emitSnapshot(releasedSnapshot);
+      }
+    };
+    connection.snapshotOnSkip = preparedSnapshot;
+
+    await controller.resumePlayback();
+
+    expect(tabs.playback.track?.videoId).toBe("resumed-track");
+    expect(tabs.playback.paused).toBe(false);
+    expect(controller.getView().localSyncStatus).toBe("in_sync");
+  });
+
+  it("does not hijack an unjoined guest's tab or skip the room after automatic host promotion", async () => {
+    const { controller, connection, tabs } = await createGuestController("ready_to_join");
+    tabs.playback = {
+      track: { videoId: "private-song" },
+      paused: false,
+      positionSeconds: 45,
+      durationSeconds: 180,
+      buffering: false,
+    };
+    const promoted = roomState();
+    promoted.revision = 3;
+    promoted.hostParticipantId = "guest";
+    promoted.participants = promoted.participants.map((p) => ({
+      ...p,
+      role: p.participantId === "guest" ? "host" : "guest",
+    }));
+    connection.emitSnapshot(promoted);
+    await flushControllerWork();
+
+    await controller.handleLocalPlaybackEvent({
+      type: "local.progress",
+      playback: tabs.playback,
+    });
+    await controller.handleLocalPlaybackEvent({
+      type: "local.ended",
+      playback: tabs.playback,
+    });
+
+    expect(tabs.applied).toEqual([]);
+    expect(connection.sent.filter((m) => m.type === "playback.skip")).toEqual([]);
+    expect(controller.getView().localSyncStatus).toBe("ready_to_join");
+  });
+
+  it("transitions honestly to out_of_sync after repeated verification failures instead of lying as in_sync", async () => {
+    const { controller, connection, tabs } = await createGuestController();
+    tabs.positionOffsetSeconds = 3;
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const next = roomState();
+      next.revision = 3 + attempt;
+      next.playback = {
+        ...next.playback,
+        positionSeconds: 20 + attempt * 10,
+      };
+      connection.emitSnapshot(next);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+
+    expect(controller.getView().localSyncStatus).toBe("out_of_sync");
+    expect(connection.sent).toContainEqual({
+      type: "participant.status",
+      syncStatus: "out_of_sync",
+    });
+  });
+
+  it("does not poll tabs in the drift monitor while the room is paused", async () => {
+    vi.useFakeTimers();
+    try {
+      const { controller, connection, tabs } = await createGuestController();
+      const getPlaybackSpy = vi.spyOn(tabs, "getPlayback");
+      const pausedState = roomState();
+      pausedState.revision = 3;
+      pausedState.playback = { ...pausedState.playback, paused: true };
+      connection.emitSnapshot(pausedState);
+      await flushControllerWork();
+      getPlaybackSpy.mockClear();
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(getPlaybackSpy).not.toHaveBeenCalled();
+      await controller.leaveParty();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

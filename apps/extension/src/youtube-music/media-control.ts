@@ -2,6 +2,15 @@ import type { PartyPlaybackState } from "@ytm-party/shared";
 
 export const MEDIA_PLAY_TIMEOUT_MS = 8_000;
 
+export class AutoplayBlockedError extends Error {
+  constructor() {
+    super(
+      "Chrome blocked automatic playback. Interact with YouTube Music, then click Rejoin playback.",
+    );
+    this.name = "AutoplayBlockedError";
+  }
+}
+
 /**
  * Preserve playback that YouTube Music has already started. Only pause when
  * the room is paused or is waiting for a scheduled future start.
@@ -25,7 +34,10 @@ export async function ensureMediaPlaying(
 ): Promise<void> {
   signal?.throwIfAborted();
   const isPlaying = () =>
-    !media.paused && !media.seeking && !media.ended && !media.error &&
+    !media.paused &&
+    !media.seeking &&
+    !media.ended &&
+    !media.error &&
     media.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA;
   if (isPlaying()) return;
 
@@ -41,11 +53,15 @@ export async function ensureMediaPlaying(
       media.removeEventListener("error", onError);
       signal?.removeEventListener("abort", onAbort);
       if (error) {
-        // Rejecting our wrapper alone leaves a native play promise pending.
-        // Pause only an unfinished start owned by this command, never music
-        // which was already playing when the command arrived.
         if (requestedPlay && !isPlaying()) media.pause();
-        reject(error);
+        if (
+          error instanceof Error &&
+          error.name === "NotAllowedError"
+        ) {
+          reject(new AutoplayBlockedError());
+        } else {
+          reject(error);
+        }
       } else {
         resolve();
       }
@@ -69,10 +85,7 @@ export async function ensureMediaPlaying(
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
       requestedPlay = true;
-      void media.play().then(
-        checkPlaying,
-        (error) => finish(error),
-      );
+      void media.play().then(checkPlaying, (error) => finish(error));
     } catch (error) {
       finish(error);
     }

@@ -62,9 +62,9 @@ npm run test:browser
 The browser command builds the extension, starts an isolated local Wrangler backend, runs two-client room flows, validates selector fixtures on the YouTube Music origin, and checks extension loading.
 Browser tests use `http://127.0.0.1:8797` so they do not reuse or disturb the normal development backend.
 
-Development defaults to `http://localhost:8787`. Production builds load the public backend URL from `apps/extension/.env.production`. That value is compiled into the extension JavaScript and scopes the generated manifest's `host_permissions` to that backend origin plus `music.youtube.com`.
+Development defaults to `http://localhost:8787`. Production builds load the public backend URL from `apps/extension/.env.production`. That value is compiled into the extension JavaScript and scopes the generated manifest's `host_permissions` to that backend origin plus `music.youtube.com`, alongside minimal `alarms`, `contextMenus`, `sidePanel`, and `storage` permissions.
 
-The backend uses two provisioned KV namespaces: `INVITES` for invite-code mappings and `RATE_LIMITS` for short-lived fixed-window request counters. Their bindings and the Durable Object migration live in `apps/backend/wrangler.jsonc`.
+Rooms use SQLite-backed Durable Objects (`PARTY_ROOMS`) addressed directly by invite code without KV writes or deletes. An optional `INVITES` KV binding remains as a read-only fallback for legacy rooms, and request throttling uses native Cloudflare `ratelimits` bindings (`CREATE_ROOM_RATE_LIMITER`, `JOIN_ROOM_RATE_LIMITER`, and `API_RATE_LIMITER`). Their bindings and the Durable Object migration live in `apps/backend/wrangler.jsonc`.
 
 After changing backend bindings or compatibility flags, regenerate the checked-in runtime and binding types with `npm --workspace apps/backend run types`.
 

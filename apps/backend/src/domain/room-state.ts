@@ -6,6 +6,7 @@ import {
   type QueueItem,
   type Track,
   normalizeRoomPermissions,
+  sanitizeTrack,
 } from "@ytm-party/shared";
 import type { RoomLimits } from "./room-limits";
 
@@ -17,6 +18,9 @@ export type RoomMutationError = {
 
 export type RoomMutationResult = {
   changed: boolean;
+  noOp?: boolean;
+  playbackStarted?: boolean;
+  kickedParticipantId?: string;
   error?: RoomMutationError;
 };
 
@@ -48,8 +52,28 @@ export function applyRoomMutation(
   }
 
   if (message.type === "participant.status") {
-    updateParticipant(state, participantId, { syncStatus: message.syncStatus });
-    return { changed: true };
+    const existing = state.participants.find(
+      (participant) => participant.participantId === participantId,
+    );
+    if (!existing) return { changed: false };
+    const statusChanged = existing.syncStatus !== message.syncStatus;
+    if (statusChanged) {
+      updateParticipant(state, participantId, { syncStatus: message.syncStatus });
+    }
+    let playbackStarted = false;
+    let prepChanged = false;
+    if (
+      message.syncStatus === "track_unavailable" ||
+      message.syncStatus === "out_of_sync"
+    ) {
+      const pruned = prunePreparationParticipant(state, participantId, nowMs);
+      prepChanged = pruned.changed;
+      playbackStarted = pruned.started;
+    }
+    return {
+      changed: statusChanged || prepChanged,
+      playbackStarted,
+    };
   }
 
   const revisionError = validateRevision(state, message.expectedRevision);
@@ -61,15 +85,104 @@ export function applyRoomMutation(
     case "participant.leave": {
       const remainingConnectedIds = new Set(connectedParticipantIds);
       remainingConnectedIds.delete(participantId);
+      const removed = removeParticipant(
+        state,
+        participantId,
+        remainingConnectedIds,
+        nowMs,
+      );
+      if (!removed) return { changed: false, noOp: true };
+      const pruned = prunePreparationParticipant(state, participantId, nowMs);
+      return { changed: true, playbackStarted: pruned.started };
+    }
+
+    case "participant.kick": {
+      const hostError = validateHost(state, participantId);
+      if (hostError) return { changed: false, error: hostError };
+      if (message.targetParticipantId === participantId) {
+        return {
+          changed: false,
+          error: {
+            code: "invalid_target",
+            message: "Use Leave party to remove yourself from the room.",
+          },
+        };
+      }
+      const remainingConnectedIds = new Set(connectedParticipantIds);
+      remainingConnectedIds.delete(message.targetParticipantId);
+      const removed = removeParticipant(
+        state,
+        message.targetParticipantId,
+        remainingConnectedIds,
+        nowMs,
+      );
+      if (!removed) return { changed: false, noOp: true };
+      const pruned = prunePreparationParticipant(
+        state,
+        message.targetParticipantId,
+        nowMs,
+      );
       return {
-        changed: removeParticipant(state, participantId, remainingConnectedIds, nowMs),
+        changed: true,
+        playbackStarted: pruned.started,
+        kickedParticipantId: message.targetParticipantId,
       };
+    }
+
+    case "host.transfer": {
+      const hostError = validateHost(state, participantId);
+      if (hostError) return { changed: false, error: hostError };
+      if (message.targetParticipantId === participantId) {
+        return { changed: false, noOp: true };
+      }
+      const target = state.participants.find(
+        (candidate) => candidate.participantId === message.targetParticipantId,
+      );
+      if (!target) {
+        return {
+          changed: false,
+          error: {
+            code: "not_found",
+            message: "That listener is no longer in the party.",
+          },
+        };
+      }
+      if (
+        connectedParticipantIds.size > 0 &&
+        !connectedParticipantIds.has(target.participantId)
+      ) {
+        return {
+          changed: false,
+          error: {
+            code: "participant_offline",
+            message: "Host controls can only be transferred to a connected listener.",
+          },
+        };
+      }
+      state.hostParticipantId = target.participantId;
+      delete state.hostDisconnectedAtMs;
+      state.participants = state.participants.map((participant) => ({
+        ...participant,
+        role:
+          participant.participantId === target.participantId ? "host" : "guest",
+      }));
+      return { changed: true };
     }
 
     case "permissions.update": {
       const hostError = validateHost(state, participantId);
       if (hostError) return { changed: false, error: hostError };
-      state.permissions = normalizeRoomPermissions(message.permissions);
+      const nextPermissions = normalizeRoomPermissions(message.permissions);
+      if (
+        state.permissions.guestsCanSkip === nextPermissions.guestsCanSkip &&
+        state.permissions.guestsCanAddToQueue ===
+          nextPermissions.guestsCanAddToQueue &&
+        state.permissions.guestsCanRemoveFromQueue ===
+          nextPermissions.guestsCanRemoveFromQueue
+      ) {
+        return { changed: false, noOp: true };
+      }
+      state.permissions = nextPermissions;
       return { changed: true };
     }
 
@@ -83,8 +196,29 @@ export function applyRoomMutation(
           nowMs - message.playback.effectiveAtMs,
         ),
       );
+      const sanitizedTrack = message.playback.track
+        ? sanitizeTrack(message.playback.track)
+        : null;
+      const preservesPreparation = Boolean(
+        state.playbackPreparation &&
+          message.playback.paused &&
+          message.playback.positionSeconds <= 0.5 &&
+          sanitizedTrack?.videoId === state.playback.track?.videoId &&
+          (message.playback.playbackId === state.playbackPreparation.playbackId ||
+            !message.playback.playbackId),
+      );
+      if (preservesPreparation) {
+        return { changed: false, noOp: true };
+      }
+
+      const trackSwitched =
+        sanitizedTrack?.videoId !== state.playback.track?.videoId;
       state.playback = {
         ...message.playback,
+        track: sanitizedTrack,
+        playbackId: trackSwitched
+          ? createPlaybackId()
+          : (message.playback.playbackId ?? state.playback.playbackId),
         positionSeconds: Math.max(
           0,
           message.playback.positionSeconds +
@@ -102,7 +236,7 @@ export function applyRoomMutation(
       if (state.playback.track) {
         const observedTrack =
           message.track?.videoId === state.playback.track.videoId
-            ? message.track
+            ? sanitizeTrack(message.track)
             : null;
         const requeuedTrack = observedTrack
           ? {
@@ -112,12 +246,11 @@ export function applyRoomMutation(
               thumbnailUrl:
                 observedTrack.thumbnailUrl ??
                 state.playback.track.thumbnailUrl,
+              durationSeconds:
+                observedTrack.durationSeconds ??
+                state.playback.track.durationSeconds,
             }
           : state.playback.track;
-        // Restore the currently-playing track to the front of the queue so the
-        // host can later "resume" into it. This intentionally bypasses
-        // maxQueueItems because it is recovering an already-active track rather
-        // than queuing a brand new one.
         state.queue.unshift({
           id: createQueueId(),
           track: requeuedTrack,
@@ -145,6 +278,9 @@ export function applyRoomMutation(
           },
         };
       }
+      if (!state.playback.track && state.queue.length === 0) {
+        return { changed: false, noOp: true };
+      }
       advanceQueue(
         state,
         nowMs,
@@ -164,10 +300,11 @@ export function applyRoomMutation(
           },
         };
       }
+      const track = sanitizeTrack(message.track);
       if (!state.playback.track) {
         prepareTrack(
           state,
-          message.track,
+          track,
           nowMs,
           connectedParticipantIds,
           createPlaybackId,
@@ -183,12 +320,17 @@ export function applyRoomMutation(
           },
         };
       }
-      addQueueItem(state, message.track, participantId, nowMs, createQueueId());
+      addQueueItem(state, track, participantId, nowMs, createQueueId());
       return { changed: true };
     }
 
     case "queue.remove": {
-      if (!canRemoveFromQueue(state, participantId)) {
+      const targetItem = state.queue.find(
+        (item) => item.id === message.queueItemId,
+      );
+      const isOwnSubmission =
+        targetItem?.addedByParticipantId === participantId;
+      if (!isOwnSubmission && !canRemoveFromQueue(state, participantId)) {
         return {
           changed: false,
           error: {
@@ -198,7 +340,16 @@ export function applyRoomMutation(
           },
         };
       }
+      if (!targetItem) return { changed: false, noOp: true };
       state.queue = state.queue.filter((item) => item.id !== message.queueItemId);
+      return { changed: true };
+    }
+
+    case "queue.clear": {
+      const hostError = validateHost(state, participantId);
+      if (hostError) return { changed: false, error: hostError };
+      if (state.queue.length === 0) return { changed: false, noOp: true };
+      state.queue = [];
       return { changed: true };
     }
 
@@ -212,8 +363,8 @@ export function applyRoomMutation(
           },
         };
       }
-      reorderQueue(state, message.queueItemIds);
-      return { changed: true };
+      const changed = reorderQueue(state, message.queueItemIds);
+      return changed ? { changed: true } : { changed: false, noOp: true };
     }
   }
 }
@@ -241,12 +392,37 @@ export function markPlaybackReady(
   };
 }
 
+export function prunePreparationParticipant(
+  state: PartyRoomState,
+  participantId: string,
+  nowMs: number,
+): { changed: boolean; started: boolean } {
+  const preparation = state.playbackPreparation;
+  if (!preparation) return { changed: false, started: false };
+  if (!preparation.eligibleParticipantIds.includes(participantId)) {
+    return { changed: false, started: false };
+  }
+  preparation.eligibleParticipantIds = preparation.eligibleParticipantIds.filter(
+    (id) => id !== participantId,
+  );
+  preparation.readyParticipantIds = preparation.readyParticipantIds.filter(
+    (id) => id !== participantId,
+  );
+  return {
+    changed: true,
+    started: releasePreparedPlayback(state, nowMs),
+  };
+}
+
 export function releasePreparedPlayback(
   state: PartyRoomState,
   nowMs: number,
 ): boolean {
   const preparation = state.playbackPreparation;
-  if (!preparation || state.playback.playbackId !== preparation.playbackId) {
+  if (!preparation) return false;
+  if (state.playback.playbackId !== preparation.playbackId) {
+    // Discard orphaned preparation state so the alarm scheduler cannot loop.
+    delete state.playbackPreparation;
     return false;
   }
   const readyIds = new Set(preparation.readyParticipantIds);
@@ -279,6 +455,7 @@ export function upsertConnectedParticipant(
   if (existing) {
     existing.displayName = displayName;
     existing.lastSeenAtMs = nowMs;
+    existing.connected = true;
     existing.role = isHost ? "host" : "guest";
     if (isHost) delete state.hostDisconnectedAtMs;
     return;
@@ -289,6 +466,7 @@ export function upsertConnectedParticipant(
     displayName,
     role: isHost ? "host" : "guest",
     syncStatus: "ready_to_join",
+    connected: true,
     connectedAtMs: nowMs,
     lastSeenAtMs: nowMs,
   });
@@ -299,7 +477,13 @@ export function markParticipantDisconnected(
   participantId: string,
   nowMs: number,
 ): boolean {
-  touchParticipant(state, participantId, nowMs);
+  const participant = state.participants.find(
+    (candidate) => candidate.participantId === participantId,
+  );
+  if (participant) {
+    participant.lastSeenAtMs = nowMs;
+    participant.connected = false;
+  }
   if (participantId !== state.hostParticipantId) return false;
   state.hostDisconnectedAtMs ??= nowMs;
   return true;
@@ -315,10 +499,17 @@ export function transferHost(
     return true;
   }
 
-  const replacement = state.participants
+  const candidates = state.participants
     .filter((participant) => connectedParticipantIds.has(participant.participantId))
-    .filter((participant) => participant.participantId !== state.hostParticipantId)
-    .sort((left, right) => left.connectedAtMs - right.connectedAtMs)[0];
+    .filter((participant) => participant.participantId !== state.hostParticipantId);
+
+  // Prefer already-synchronized listeners over unjoined guests so host transfer
+  // does not immediately disrupt someone who has not clicked Join playback yet.
+  const replacement =
+    candidates
+      .filter((participant) => participant.syncStatus === "in_sync")
+      .sort((left, right) => left.connectedAtMs - right.connectedAtMs)[0] ??
+    candidates.sort((left, right) => left.connectedAtMs - right.connectedAtMs)[0];
 
   if (!replacement) return false;
 
@@ -351,10 +542,14 @@ export function removeParticipant(
   if (state.participants.length === previousLength) return false;
 
   if (state.hostParticipantId === participantId) {
+    const connectedCandidates = state.participants.filter((participant) =>
+      connectedParticipantIds.has(participant.participantId),
+    );
     const replacement =
-      state.participants
-        .filter((participant) => connectedParticipantIds.has(participant.participantId))
+      connectedCandidates
+        .filter((participant) => participant.syncStatus === "in_sync")
         .sort((left, right) => left.connectedAtMs - right.connectedAtMs)[0] ??
+      connectedCandidates.sort((left, right) => left.connectedAtMs - right.connectedAtMs)[0] ??
       state.participants
         .slice()
         .sort((left, right) => left.connectedAtMs - right.connectedAtMs)[0];
@@ -364,10 +559,10 @@ export function removeParticipant(
       if (connectedParticipantIds.has(replacement.participantId)) {
         delete state.hostDisconnectedAtMs;
       } else {
-        // An offline successor must remain eligible for takeover when another
-        // guest reconnects, even if the original host left voluntarily.
         state.hostDisconnectedAtMs = nowMs;
       }
+    } else {
+      delete state.hostDisconnectedAtMs;
     }
   }
 
@@ -548,7 +743,8 @@ function preparationParticipants(
     .filter(
       (participant) =>
         participant.syncStatus === "in_sync" ||
-        participant.syncStatus === "ready_to_resume",
+        participant.syncStatus === "ready_to_resume" ||
+        participant.syncStatus === "navigating",
     )
     .filter(
       (participant) =>
@@ -558,7 +754,8 @@ function preparationParticipants(
     .map((participant) => participant.participantId);
 }
 
-function reorderQueue(state: PartyRoomState, queueItemIds: string[]): void {
+function reorderQueue(state: PartyRoomState, queueItemIds: string[]): boolean {
+  const previousIds = state.queue.map((item) => item.id);
   const byId = new Map(state.queue.map((item) => [item.id, item]));
   const reordered: QueueItem[] = [];
 
@@ -569,5 +766,10 @@ function reorderQueue(state: PartyRoomState, queueItemIds: string[]): void {
 
   const requestedIds = new Set(queueItemIds);
   const omitted = state.queue.filter((item) => !requestedIds.has(item.id));
-  state.queue = [...reordered, ...omitted];
+  const nextQueue = [...reordered, ...omitted];
+  const changed =
+    nextQueue.length !== previousIds.length ||
+    nextQueue.some((item, index) => item.id !== previousIds[index]);
+  if (changed) state.queue = nextQueue;
+  return changed;
 }

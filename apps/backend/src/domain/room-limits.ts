@@ -19,6 +19,10 @@ const DEFAULT_LIMITS: RoomLimits = {
   maxDisplayNameLength: 40,
 };
 
+// Strip ASCII control characters, C1 controls, and Unicode bidi overrides.
+const UNSAFE_DISPLAY_NAME_CHARS =
+  /[\u0000-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g;
+
 export function readRoomLimits(env: Env): RoomLimits {
   return {
     maxParticipants: readPositiveInteger(
@@ -55,7 +59,10 @@ export function normalizeDisplayName(
 ): string | null {
   if (value === undefined || value === null || value === "") return fallback;
   if (typeof value !== "string") return null;
-  const normalized = value.trim();
+  const normalized = value
+    .replace(UNSAFE_DISPLAY_NAME_CHARS, "")
+    .replace(/\s+/g, " ")
+    .trim();
   if (!normalized || normalized.length > maxLength) return null;
   return normalized;
 }

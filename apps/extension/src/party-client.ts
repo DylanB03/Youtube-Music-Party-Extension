@@ -1,7 +1,7 @@
 import {
+  MonotonicClockEstimator,
   type ClientMessage,
   type PartyRoomState,
-  estimateClockOffsetMs,
 } from "@ytm-party/shared";
 import { wsUrl } from "./config";
 import { PendingOperationRegistry } from "./pending-operations";
@@ -15,12 +15,19 @@ import type {
 type Listener = (state: PartyRoomState) => void;
 type ErrorListener = (message: string) => void;
 type ConnectionStateListener = (state: ConnectionState) => void;
+
+type PartyClientOptions = {
+  onScheduleReconnectAlarm?: (delayMs: number) => void;
+  onClearReconnectAlarm?: () => void;
+};
+
 const OPERATION_TIMEOUT_MS = 15_000;
-// WebSocket traffic must occur within Chrome's 30-second worker idle window,
-// including while the host is paused or a guest has not joined playback yet.
-const CLOCK_RESYNC_INTERVAL_MS = 20_000;
-const CLOCK_SYNC_BURST_SIZE = 5;
-const CLOCK_SAMPLE_WINDOW_SIZE = 8;
+// Keep Chrome's 30s MV3 service-worker idle window alive via Cloudflare's
+// zero-cost WebSocket auto-response ("ping" -> "pong", 0 DO wakes/writes).
+const KEEPALIVE_INTERVAL_MS = 24_000;
+const INITIAL_CLOCK_SAMPLE_COUNT = 5;
+const INITIAL_CLOCK_SAMPLE_SPACING_MS = 300;
+const CLOCK_RESYNC_INTERVAL_MS = 90_000;
 const SOCKET_OPEN_TIMEOUT_MS = 10_000;
 const RECONNECT_FAILURE_AFTER_MS = 2 * 60_000;
 
@@ -31,20 +38,26 @@ export class PartyClient {
   private errorListeners = new Set<ErrorListener>();
   private connectionStateListeners = new Set<ConnectionStateListener>();
   private pendingOperations: PendingOperationRegistry;
-  private pendingMessages: ClientMessage[] = [];
+  // Deduplicated pending slots replace unbounded offline queues.
+  private pendingStatus: Extract<ClientMessage, { type: "participant.status" }> | null =
+    null;
+  private pendingReady: Extract<ClientMessage, { type: "playback.ready" }> | null =
+    null;
+  private pendingSnapshotRequest = false;
   private intentionallyClosed = false;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private pingTimer: ReturnType<typeof setTimeout> | null = null;
+  private keepaliveTimer: ReturnType<typeof setTimeout> | null = null;
+  private clockSyncTimer: ReturnType<typeof setTimeout> | null = null;
   private socketOpenTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectStartedAtMs: number | null = null;
   private opening = false;
-  private clockSamples: Array<{ offsetMs: number; roundTripMs: number }> = [];
-  clockOffsetMs = 0;
+  private readonly clockEstimator = new MonotonicClockEstimator();
 
   constructor(
     private readonly roomId: string,
     private readonly requestConnectionTicket: () => Promise<string>,
+    private readonly options: PartyClientOptions = {},
   ) {
     this.pendingOperations = new PendingOperationRegistry(
       OPERATION_TIMEOUT_MS,
@@ -55,14 +68,31 @@ export class PartyClient {
     );
   }
 
+  get clockOffsetMs(): number {
+    return this.clockEstimator.wallClockOffsetMs(monotonicNow(), Date.now());
+  }
+
   connect(): void {
-    if (this.opening || (this.socket && this.socket.readyState <= WebSocket.OPEN)) return;
+    if (
+      this.opening ||
+      (this.socket && this.socket.readyState <= WebSocket.OPEN)
+    ) {
+      return;
+    }
     this.intentionallyClosed = false;
+    this.clearReconnectTimers();
     this.emitConnectionState(
       this.reconnectAttempt > 0 ? this.reconnectState() : "connecting",
     );
     this.opening = true;
     void this.openSocket();
+  }
+
+  retryReconnectNow(): void {
+    if (this.intentionallyClosed) return;
+    if (this.socket && this.socket.readyState <= WebSocket.OPEN) return;
+    this.clearReconnectTimers();
+    this.connect();
   }
 
   private async openSocket(): Promise<void> {
@@ -73,6 +103,7 @@ export class PartyClient {
       this.opening = false;
       if (error instanceof Error && error.name === "PartyExpiredError") {
         this.intentionallyClosed = true;
+        this.clearReconnectTimers();
         this.emitError("This party has expired. Create or join another party.");
         this.emitConnectionState("expired");
         return;
@@ -86,10 +117,13 @@ export class PartyClient {
       this.opening = false;
       return;
     }
-    const url = wsUrl(`/rooms/${this.roomId}/connect?ticket=${encodeURIComponent(ticket)}`);
+
+    // Pass the one-use connection ticket via WebSocket subprotocol instead of
+    // URL query parameters so it does not leak into HTTP/observability URL logs.
+    const url = wsUrl(`/rooms/${encodeURIComponent(this.roomId)}/connect`);
     let socket: WebSocket;
     try {
-      socket = new WebSocket(url);
+      socket = new WebSocket(url, ["togethertune.v2", `ticket.${ticket}`]);
     } catch {
       this.opening = false;
       this.emitError("Party connection failed.");
@@ -100,25 +134,38 @@ export class PartyClient {
     socket.addEventListener("open", () => {
       if (this.socket !== socket) return;
       this.clearSocketOpenTimer();
+      this.clearReconnectTimers();
       this.opening = false;
       this.reconnectAttempt = 0;
       this.reconnectStartedAtMs = null;
+      this.clockEstimator.reset();
       this.emitConnectionState("connected");
       this.resendPendingOperations();
       this.flushPendingMessages();
-      this.send({ type: "room.snapshot.request" });
-      this.syncClockAndScheduleRefresh();
+      this.scheduleKeepalive();
+      this.runSpacedClockSync(INITIAL_CLOCK_SAMPLE_COUNT);
     });
     socket.addEventListener("message", (event) => this.handleMessage(event.data));
-    socket.addEventListener("error", () => this.emitError("Party connection failed."));
+    socket.addEventListener("error", () =>
+      this.emitError("Party connection failed."),
+    );
     socket.addEventListener("close", (event) => {
       if (this.socket !== socket) return;
       this.clearSocketOpenTimer();
+      this.clearActiveSocketTimers();
       this.opening = false;
       this.socket = null;
-      if (event.code === 1001 && event.reason === "Party expired") {
+      if (
+        (event.code === 1001 && event.reason === "Party expired") ||
+        (event.code === 1008 && event.reason === "Removed by host")
+      ) {
         this.intentionallyClosed = true;
-        this.emitError("This party has expired. Create or join another party.");
+        this.clearReconnectTimers();
+        this.emitError(
+          event.code === 1008
+            ? "You were removed from the party by the host."
+            : "This party has expired. Create or join another party.",
+        );
         this.emitConnectionState("expired");
         return;
       }
@@ -128,7 +175,9 @@ export class PartyClient {
       }
     });
     this.socketOpenTimer = setTimeout(() => {
-      if (this.socket !== socket || socket.readyState !== WebSocket.CONNECTING) return;
+      if (this.socket !== socket || socket.readyState !== WebSocket.CONNECTING) {
+        return;
+      }
       this.socket = null;
       this.opening = false;
       this.emitError("Party connection timed out.");
@@ -140,15 +189,16 @@ export class PartyClient {
   disconnect(): void {
     this.intentionallyClosed = true;
     this.opening = false;
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = null;
-    if (this.pingTimer) clearTimeout(this.pingTimer);
-    this.pingTimer = null;
+    this.clearReconnectTimers();
+    this.clearActiveSocketTimers();
     this.clearSocketOpenTimer();
     this.reconnectStartedAtMs = null;
     this.socket?.close();
     this.socket = null;
-    this.pendingMessages = [];
+    this.pendingStatus = null;
+    this.pendingReady = null;
+    this.pendingSnapshotRequest = false;
+    this.clockEstimator.reset();
     this.pendingOperations.rejectAll(new Error("Party connection was closed."));
     this.emitConnectionState("closed");
   }
@@ -171,7 +221,13 @@ export class PartyClient {
 
   send(message: ClientMessage): void {
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
-      this.pendingMessages.push(message);
+      if (message.type === "participant.status") {
+        this.pendingStatus = message;
+      } else if (message.type === "playback.ready") {
+        this.pendingReady = message;
+      } else if (message.type === "room.snapshot.request") {
+        this.pendingSnapshotRequest = true;
+      }
       return;
     }
     this.socket.send(JSON.stringify(message));
@@ -186,6 +242,9 @@ export class PartyClient {
   }
 
   private handleMessage(raw: unknown): void {
+    // Ignore Cloudflare's zero-cost WebSocket hibernation auto-response pong.
+    if (raw === "pong") return;
+
     const message = parseServerMessage(raw);
     if (!message) {
       this.emitError("The party sent an invalid message. Reconnecting...");
@@ -210,41 +269,42 @@ export class PartyClient {
     }
 
     if (message.type === "clock.pong") {
-      const clientReceivedAtMs = Date.now();
-      const offsetMs = estimateClockOffsetMs(
+      this.clockEstimator.recordSample(
         message.clientSentAtMs,
-        clientReceivedAtMs,
+        monotonicNow(),
         message.serverSentAtMs,
       );
-      this.clockSamples = [
-        ...this.clockSamples,
-        {
-          offsetMs,
-          roundTripMs: Math.max(
-            0,
-            clientReceivedAtMs - message.clientSentAtMs,
-          ),
-        },
-      ].slice(-CLOCK_SAMPLE_WINDOW_SIZE);
-      this.clockOffsetMs =
-        this.clockSamples
-          .slice()
-          .sort((left, right) => left.roundTripMs - right.roundTripMs)[0]
-          ?.offsetMs ?? offsetMs;
     }
   }
 
-  private syncClockAndScheduleRefresh(): void {
-    if (this.pingTimer) clearTimeout(this.pingTimer);
-    for (let sample = 0; sample < CLOCK_SYNC_BURST_SIZE; sample += 1) {
-      this.send({ type: "clock.ping", clientSentAtMs: Date.now() });
-    }
-    this.pingTimer = setTimeout(() => {
-      this.pingTimer = null;
+  private scheduleKeepalive(): void {
+    if (this.keepaliveTimer) clearTimeout(this.keepaliveTimer);
+    this.keepaliveTimer = setTimeout(() => {
+      this.keepaliveTimer = null;
       if (this.socket?.readyState === WebSocket.OPEN) {
-        this.syncClockAndScheduleRefresh();
+        this.socket.send("ping");
+        this.scheduleKeepalive();
       }
-    }, CLOCK_RESYNC_INTERVAL_MS);
+    }, KEEPALIVE_INTERVAL_MS);
+  }
+
+  private runSpacedClockSync(remainingSamples: number): void {
+    if (this.clockSyncTimer) clearTimeout(this.clockSyncTimer);
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return;
+
+    this.send({ type: "clock.ping", clientSentAtMs: monotonicNow() });
+    const nextDelayMs =
+      remainingSamples > 1
+        ? INITIAL_CLOCK_SAMPLE_SPACING_MS
+        : CLOCK_RESYNC_INTERVAL_MS;
+    const nextCount = remainingSamples > 1 ? remainingSamples - 1 : 1;
+
+    this.clockSyncTimer = setTimeout(() => {
+      this.clockSyncTimer = null;
+      if (this.socket?.readyState === WebSocket.OPEN) {
+        this.runSpacedClockSync(nextCount);
+      }
+    }, nextDelayMs);
   }
 
   private scheduleReconnect(): void {
@@ -253,6 +313,7 @@ export class PartyClient {
     this.reconnectAttempt += 1;
     const exponentialDelay = 500 * 2 ** Math.min(this.reconnectAttempt - 1, 6);
     const jitter = Math.floor(Math.random() * 250);
+    const delayMs = Math.min(exponentialDelay + jitter, 30_000);
     const state = this.reconnectState();
     if (state === "failed") {
       this.emitError(
@@ -260,10 +321,11 @@ export class PartyClient {
       );
     }
     this.emitConnectionState(state);
+    this.options.onScheduleReconnectAlarm?.(delayMs);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
-    }, Math.min(exponentialDelay + jitter, 30_000));
+    }, delayMs);
   }
 
   private reconnectState(): Extract<ConnectionState, "reconnecting" | "failed"> {
@@ -271,6 +333,19 @@ export class PartyClient {
       Date.now() - this.reconnectStartedAtMs >= RECONNECT_FAILURE_AFTER_MS
       ? "failed"
       : "reconnecting";
+  }
+
+  private clearReconnectTimers(): void {
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.options.onClearReconnectAlarm?.();
+  }
+
+  private clearActiveSocketTimers(): void {
+    if (this.keepaliveTimer) clearTimeout(this.keepaliveTimer);
+    this.keepaliveTimer = null;
+    if (this.clockSyncTimer) clearTimeout(this.clockSyncTimer);
+    this.clockSyncTimer = null;
   }
 
   private clearSocketOpenTimer(): void {
@@ -287,10 +362,19 @@ export class PartyClient {
 
   private flushPendingMessages(): void {
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return;
-    const pending = this.pendingMessages;
-    this.pendingMessages = [];
-    for (const message of pending) {
-      this.socket.send(JSON.stringify(message));
+    if (this.pendingStatus) {
+      const status = this.pendingStatus;
+      this.pendingStatus = null;
+      this.socket.send(JSON.stringify(status));
+    }
+    if (this.pendingReady) {
+      const ready = this.pendingReady;
+      this.pendingReady = null;
+      this.socket.send(JSON.stringify(ready));
+    }
+    if (this.pendingSnapshotRequest) {
+      this.pendingSnapshotRequest = false;
+      this.socket.send(JSON.stringify({ type: "room.snapshot.request" }));
     }
   }
 
@@ -301,4 +385,11 @@ export class PartyClient {
   private emitConnectionState(state: ConnectionState): void {
     for (const listener of this.connectionStateListeners) listener(state);
   }
+}
+
+function monotonicNow(): number {
+  if (typeof performance !== "undefined" && typeof performance.now === "function") {
+    return performance.now();
+  }
+  return Date.now();
 }

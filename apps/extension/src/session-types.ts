@@ -6,9 +6,10 @@ import type {
 } from "@ytm-party/shared";
 
 export type PartyConnection = {
-  clockOffsetMs: number;
+  readonly clockOffsetMs: number;
   connect(): void;
   disconnect(): void;
+  retryReconnectNow?(): void;
   onSnapshot(listener: (state: PartyRoomState) => void): () => void;
   onError(listener: (message: string) => void): () => void;
   onConnectionState(listener: (state: ConnectionState) => void): () => void;
@@ -45,6 +46,8 @@ export type ActiveSession = StoredSession & {
 
 export type SessionView = {
   roomId: string | null;
+  inviteUrl?: string;
+  partyTabId?: number | null;
   participantId: string | null;
   displayName: string | null;
   localSyncStatus: SyncStatus;

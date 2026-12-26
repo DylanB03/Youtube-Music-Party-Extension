@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ParticipantState, SyncStatus } from "@ytm-party/shared";
 import {
+  presentParticipantStatus,
   presentSyncStatus,
   summarizePartySync,
 } from "./room-presentation";
@@ -56,6 +57,20 @@ describe("room presentation", () => {
       label: "2 listeners are reconnecting",
       tone: "warning",
     });
+  });
+
+  it("presents disconnected participants as Offline and excludes them from active sync summary", () => {
+    const offlineGuest: ParticipantState = {
+      ...participant("guest", "in_sync"),
+      connected: false,
+    };
+    expect(presentParticipantStatus(offlineGuest)).toEqual({
+      label: "Offline",
+      tone: "neutral",
+    });
+    expect(
+      summarizePartySync([participant("host", "in_sync"), offlineGuest]),
+    ).toEqual({ label: "Everyone in sync", tone: "success" });
   });
 });
 

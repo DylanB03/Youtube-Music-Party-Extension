@@ -693,4 +693,138 @@ describe("party room mutations", () => {
     });
     expect(state.queue).toHaveLength(1);
   });
+
+  it("allows guests to remove their own queued submissions even when global guest removal is disabled", () => {
+    const state = createRoomState();
+    state.queue = [
+      {
+        id: "host-item",
+        track: { videoId: "track-1" },
+        addedByParticipantId: "host",
+        addedAtMs: 1_000,
+      },
+      {
+        id: "guest-item",
+        track: { videoId: "track-2" },
+        addedByParticipantId: "guest",
+        addedAtMs: 1_100,
+      },
+    ];
+
+    const ownRemove = applyRoomMutation(
+      state,
+      {
+        type: "queue.remove",
+        operationId: "own-remove",
+        queueItemId: "guest-item",
+        expectedRevision: 4,
+      },
+      "guest",
+      2_000,
+      () => "unused",
+    );
+    expect(ownRemove.changed).toBe(true);
+    expect(state.queue.map((item) => item.id)).toEqual(["host-item"]);
+  });
+
+  it("keeps preparation barrier active across rapid double-skips when listeners are navigating", () => {
+    const state = createRoomState();
+    state.participants.forEach((participant) => {
+      participant.syncStatus = "navigating";
+    });
+    state.queue.push({
+      id: "q2",
+      track: { videoId: "track-2" },
+      addedByParticipantId: "host",
+      addedAtMs: 1_500,
+    });
+
+    applyRoomMutation(
+      state,
+      { type: "playback.skip", operationId: "double-skip", expectedRevision: 4 },
+      "host",
+      3_000,
+      () => "unused",
+      undefined,
+      new Set(["host", "guest"]),
+      () => "playback-2",
+    );
+
+    expect(state.playback.paused).toBe(true);
+    expect(state.playbackPreparation?.eligibleParticipantIds).toEqual([
+      "host",
+      "guest",
+    ]);
+  });
+
+  it("prefers an in_sync guest over an unjoined ready_to_join guest during automatic host transfer", () => {
+    const state = createRoomState();
+    state.participants = [
+      {
+        participantId: "host",
+        displayName: "Host",
+        role: "host",
+        syncStatus: "in_sync",
+        connectedAtMs: 100,
+        lastSeenAtMs: 100,
+      },
+      {
+        participantId: "unjoined-guest",
+        displayName: "Unjoined",
+        role: "guest",
+        syncStatus: "ready_to_join",
+        connectedAtMs: 150,
+        lastSeenAtMs: 150,
+      },
+      {
+        participantId: "synced-guest",
+        displayName: "Synced",
+        role: "guest",
+        syncStatus: "in_sync",
+        connectedAtMs: 250,
+        lastSeenAtMs: 250,
+      },
+    ];
+    markParticipantDisconnected(state, "host", 1_000);
+    expect(transferHost(state, new Set(["unjoined-guest", "synced-guest"]))).toBe(true);
+    expect(state.hostParticipantId).toBe("synced-guest");
+  });
+
+  it("supports explicit host transfer and host queue clearing", () => {
+    const state = createRoomState();
+    state.queue = [
+      {
+        id: "q1",
+        track: { videoId: "track-1" },
+        addedByParticipantId: "host",
+        addedAtMs: 1_000,
+      },
+    ];
+    const clearResult = applyRoomMutation(
+      state,
+      { type: "queue.clear", operationId: "clear-1", expectedRevision: 4 },
+      "host",
+      2_000,
+      () => "unused",
+    );
+    expect(clearResult.changed).toBe(true);
+    expect(state.queue).toEqual([]);
+
+    const transferResult = applyRoomMutation(
+      state,
+      {
+        type: "host.transfer",
+        operationId: "transfer-1",
+        targetParticipantId: "guest",
+        expectedRevision: 4,
+      },
+      "host",
+      2_100,
+      () => "unused",
+      undefined,
+      new Set(["host", "guest"]),
+    );
+    expect(transferResult.changed).toBe(true);
+    expect(state.hostParticipantId).toBe("guest");
+  });
 });

@@ -3,6 +3,7 @@ import type {
   ExtensionResponse,
   LocalPlaybackState,
   PartyPlaybackState,
+  TabSyncTarget,
   Track,
 } from "@ytm-party/shared";
 import { browser } from "./browser";
@@ -34,10 +35,14 @@ export class YouTubeMusicTabGateway {
   ): Promise<PlaybackApplicationResult> {
     signal?.throwIfAborted();
     const targetTabId = await abortable(this.resolveTargetTabId(tabId), signal);
-    const result = await this.sendPlaybackCommand<PlaybackApplicationResult>(targetTabId, {
-      type: "content.applyPlayback",
-      playback,
-    }, signal);
+    const result = await this.sendPlaybackCommand<PlaybackApplicationResult>(
+      targetTabId,
+      {
+        type: "content.applyPlayback",
+        playback,
+      },
+      signal,
+    );
     if (!result) throw new Error("YouTube Music did not accept the playback command.");
     return result;
   }
@@ -50,11 +55,26 @@ export class YouTubeMusicTabGateway {
   ): Promise<void> {
     signal?.throwIfAborted();
     const targetTabId = await abortable(this.resolveTargetTabId(tabId), signal);
-    await this.sendPlaybackCommand<null>(targetTabId, {
-      type: "content.adjustPlaybackRate",
-      playbackRate,
-      durationMs,
-    }, signal);
+    await this.sendPlaybackCommand<null>(
+      targetTabId,
+      {
+        type: "content.adjustPlaybackRate",
+        playbackRate,
+        durationMs,
+      },
+      signal,
+    );
+  }
+
+  async setSyncTarget(
+    target: TabSyncTarget | null,
+    tabId?: number,
+  ): Promise<void> {
+    if (!tabId) return;
+    await this.sendToTab<null>(tabId, {
+      type: "content.setSyncTarget",
+      target,
+    }).catch(() => undefined);
   }
 
   async getContextSong(tabId?: number): Promise<Track | null> {
@@ -63,27 +83,22 @@ export class YouTubeMusicTabGateway {
     });
   }
 
-  async getDiagnostics(): Promise<Record<string, unknown> | null> {
-    const targetTabId = await this.resolveTargetTabId();
-    return this.sendToTab<Record<string, unknown>>(targetTabId, {
-      type: "content.getDiagnostics",
-    });
-  }
-
   async resolvePartyTabId(preferredTabId?: number): Promise<number | null> {
     if (preferredTabId != null) {
-      return await this.isMusicTab(preferredTabId) ? preferredTabId : null;
+      return (await this.isMusicTab(preferredTabId)) ? preferredTabId : null;
     }
     const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
     if (tab?.id && tab.url?.startsWith(YOUTUBE_MUSIC_URL_PREFIX)) return tab.id;
-    const [musicTab] = await browser.tabs.query({ url: `${YOUTUBE_MUSIC_URL_PREFIX}*` });
+    const [musicTab] = await browser.tabs.query({
+      url: `${YOUTUBE_MUSIC_URL_PREFIX}*`,
+    });
     return musicTab?.id ?? null;
   }
 
-  private async resolveTargetTabId(preferredTabId?: number): Promise<number | undefined> {
+  private async resolveTargetTabId(
+    preferredTabId?: number,
+  ): Promise<number | undefined> {
     const tabId = await this.resolvePartyTabId(preferredTabId);
-    // A bound tab disappearing must not redirect room commands to a different
-    // tab while the controller still accepts events from the original one.
     if (tabId === null) throw new Error("Open YouTube Music, then Rejoin playback.");
     return tabId;
   }
@@ -105,7 +120,10 @@ export class YouTubeMusicTabGateway {
 
     let response: ExtensionResponse<T>;
     try {
-      response = (await browser.tabs.sendMessage(tabId, request)) as ExtensionResponse<T>;
+      response = (await browser.tabs.sendMessage(
+        tabId,
+        request,
+      )) as ExtensionResponse<T>;
     } catch {
       return null;
     }
@@ -116,7 +134,10 @@ export class YouTubeMusicTabGateway {
 
   private async sendPlaybackCommand<T>(
     tabId: number | undefined,
-    request: Extract<ExtensionRequest, { type: "content.applyPlayback" | "content.adjustPlaybackRate" }>,
+    request: Extract<
+      ExtensionRequest,
+      { type: "content.applyPlayback" | "content.adjustPlaybackRate" }
+    >,
     signal?: AbortSignal,
   ): Promise<T | null> {
     signal?.throwIfAborted();
@@ -125,18 +146,21 @@ export class YouTubeMusicTabGateway {
     let onAbort = () => {};
     const cancelled = new Promise<never>((_resolve, reject) => {
       onAbort = () => {
-        // Never resolve a replacement tab for cancellation. Bound the IPC wait
-        // so a vanished content script cannot strand the Leave action.
-        acknowledgement = abortable(this.sendToTab(tabId, {
-          type: "content.cancelPlayback", commandId,
-        }), AbortSignal.timeout(2_000)).catch(() => undefined);
+        acknowledgement = abortable(
+          this.sendToTab(tabId, {
+            type: "content.cancelPlayback",
+            commandId,
+          }),
+          AbortSignal.timeout(2_000),
+        ).catch(() => undefined);
         void acknowledgement.then(() => reject(signal!.reason));
       };
       signal?.addEventListener("abort", onAbort, { once: true });
     });
     try {
       const result = await Promise.race([
-        this.sendToTab<T>(tabId, { ...request, commandId }), cancelled,
+        this.sendToTab<T>(tabId, { ...request, commandId }),
+        cancelled,
       ]);
       signal?.throwIfAborted();
       return result;

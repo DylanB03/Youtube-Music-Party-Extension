@@ -1,6 +1,8 @@
 import type { ServerMessage } from "@ytm-party/shared";
 
-export type Env = Cloudflare.Env & {
+export type Env = Omit<Cloudflare.Env, "INVITES"> & {
+  INVITES?: KVNamespace;
+  ROOM_TOKEN_SECRET?: string;
   HOST_RECONNECT_GRACE_MS?: string;
   MAX_PARTICIPANTS?: string;
   MAX_QUEUE_ITEMS?: string;
@@ -28,6 +30,7 @@ export type RoomAuth = {
     string,
     Extract<ServerMessage, { type: "operation.result" }>
   >;
+  usesLegacyInviteKv?: boolean;
 };
 
 export type SessionMeta = {

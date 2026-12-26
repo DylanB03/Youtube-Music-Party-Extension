@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ExtensionRequest } from "@ytm-party/shared";
 import { browser } from "../../src/browser";
 import { sendExtensionRequest } from "../../src/extension-messaging";
@@ -13,6 +13,7 @@ const initialView: SessionView = {
 };
 
 export type PartyFeedback = {
+  id: number;
   kind: "error" | "success";
   message: string;
 };
@@ -25,15 +26,28 @@ export type PartyAction = (
 
 export function usePartySession() {
   const [view, setView] = useState<SessionView>(initialView);
-  const [pendingAction, setPendingAction] = useState<string | null>(null);
+  const [pendingActions, setPendingActions] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [feedback, setFeedback] = useState<PartyFeedback | null>(null);
-  const actionGeneration = useRef(0);
+  const [dismissedError, setDismissedError] = useState<string | null>(null);
+  const feedbackSeq = useRef(0);
+  const leaveGeneration = useRef(0);
+
+  const reportFeedback = useCallback(
+    (next: { kind: "error" | "success"; message: string }) => {
+      feedbackSeq.current += 1;
+      setFeedback({ id: feedbackSeq.current, ...next });
+    },
+    [],
+  );
 
   useEffect(() => {
     void refresh();
     const listener = (message: { type?: string; state?: SessionView }) => {
       if (message.type !== "party.stateChanged" || !message.state) return;
       setView(message.state);
+      if (!message.state.lastError) setDismissedError(null);
     };
     browser.runtime.onMessage.addListener(listener);
     return () => {
@@ -49,10 +63,10 @@ export function usePartySession() {
       if (response.ok) {
         setView(response.data);
       } else {
-        setFeedback({ kind: "error", message: response.error });
+        reportFeedback({ kind: "error", message: response.error });
       }
     } catch {
-      setFeedback({
+      reportFeedback({
         kind: "error",
         message: "The extension service worker is unavailable. Reopen the panel.",
       });
@@ -65,36 +79,48 @@ export function usePartySession() {
     successMessage?: string,
   ): Promise<boolean> {
     const isEmergencyLeave = request.type === "party.leave";
-    if (pendingAction && !isEmergencyLeave) return false;
-    const generation = actionGeneration.current + 1;
-    actionGeneration.current = generation;
-    setPendingAction(actionName);
-    setFeedback(null);
+    if (!isEmergencyLeave && pendingActions.has(actionName)) return false;
+
+    if (isEmergencyLeave) {
+      leaveGeneration.current += 1;
+    }
+    const generation = leaveGeneration.current;
+
+    setPendingActions((prev) => {
+      const next = new Set(prev);
+      next.add(actionName);
+      return next;
+    });
+    if (feedback?.kind === "error") setFeedback(null);
 
     try {
       const response = await sendExtensionRequest<SessionView>(request);
-      if (generation !== actionGeneration.current) return false;
+      if (generation !== leaveGeneration.current) return false;
       if (!response.ok) {
-        setFeedback({ kind: "error", message: response.error });
+        reportFeedback({ kind: "error", message: response.error });
         return false;
       }
 
       setView(response.data);
+      setDismissedError(null);
       if (successMessage) {
-        setFeedback({ kind: "success", message: successMessage });
+        reportFeedback({ kind: "success", message: successMessage });
       }
       return true;
     } catch {
-      if (generation !== actionGeneration.current) return false;
-      setFeedback({
+      if (generation !== leaveGeneration.current) return false;
+      reportFeedback({
         kind: "error",
         message: "The action could not reach the extension service worker.",
       });
       return false;
     } finally {
-      if (generation === actionGeneration.current) {
-        setPendingAction(null);
-      }
+      setPendingActions((prev) => {
+        if (!prev.has(actionName)) return prev;
+        const next = new Set(prev);
+        next.delete(actionName);
+        return next;
+      });
     }
   }
 
@@ -102,16 +128,22 @@ export function usePartySession() {
     setFeedback(null);
   }
 
-  function reportFeedback(nextFeedback: PartyFeedback): void {
-    setFeedback(nextFeedback);
+  function dismissSessionError(): void {
+    if (view.lastError) setDismissedError(view.lastError);
   }
+
+  const visibleSessionError =
+    view.lastError && view.lastError !== dismissedError ? view.lastError : null;
 
   return {
     view,
-    pendingAction,
+    pendingActions,
+    isPending: (actionName: string) => pendingActions.has(actionName),
     feedback,
+    visibleSessionError,
     act,
     clearFeedback,
+    dismissSessionError,
     reportFeedback,
   };
 }

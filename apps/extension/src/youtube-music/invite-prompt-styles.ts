@@ -2,7 +2,7 @@ export const INVITE_PROMPT_STYLES = `
   :host {
     bottom: 24px;
     display: block;
-    font-family: Roboto, Arial, sans-serif;
+    font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     position: fixed;
     right: 24px;
     width: min(380px, calc(100vw - 32px));
@@ -10,18 +10,18 @@ export const INVITE_PROMPT_STYLES = `
   }
 
   .prompt {
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 20px;
     background:
-      radial-gradient(circle at 92% 8%, rgba(255, 202, 40, 0.26), transparent 34%),
-      #171717;
-    box-shadow: 0 20px 70px rgba(0, 0, 0, 0.48);
-    color: #fff;
+      radial-gradient(circle at 92% 8%, rgba(255, 106, 53, 0.22), transparent 36%),
+      #18181b;
+    box-shadow: 0 20px 64px rgba(0, 0, 0, 0.55);
+    color: #f5f3f0;
     padding: 20px;
   }
 
   .eyebrow {
-    color: #ffca28;
+    color: #ff6a35;
     font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.12em;
@@ -30,23 +30,25 @@ export const INVITE_PROMPT_STYLES = `
   }
 
   h2 {
-    font-size: 22px;
-    line-height: 1.05;
+    font-size: 21px;
+    line-height: 1.1;
     margin: 0;
+    letter-spacing: -0.02em;
   }
 
   p {
-    color: #c8c8c8;
+    color: #b4aea8;
     font-size: 13px;
     line-height: 1.45;
     margin: 10px 0 16px;
   }
 
   .code {
-    border-radius: 10px;
-    background: #2b2b2b;
-    color: #ffca28;
-    font-family: monospace;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 12px;
+    background: #232328;
+    color: #f5f3f0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 17px;
     font-weight: 700;
     letter-spacing: 0.18em;
@@ -65,19 +67,28 @@ export const INVITE_PROMPT_STYLES = `
     border-radius: 999px;
     cursor: pointer;
     font: inherit;
-    font-weight: 700;
+    font-size: 13px;
+    font-weight: 600;
     padding: 10px 14px;
   }
 
   .open {
-    background: #ff0033;
-    color: white;
+    background: #ff6a35;
+    color: #ffffff;
     flex: 1;
   }
 
+  .open:hover:not(:disabled) {
+    background: #ff7e50;
+  }
+
   .dismiss {
-    background: #333;
-    color: #ddd;
+    background: #2b2b31;
+    color: #d7d2cc;
+  }
+
+  .dismiss:hover:not(:disabled) {
+    background: #35353d;
   }
 
   button:disabled {

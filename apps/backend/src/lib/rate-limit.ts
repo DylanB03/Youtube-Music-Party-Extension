@@ -4,8 +4,10 @@ type RateLimitOptions = {
   scope:
     | "create-room"
     | "join-room"
+    | "join-page"
     | "resolve-room"
     | "connection-ticket"
+    | "connect-room"
     | "leave-room";
 };
 
@@ -18,11 +20,13 @@ export async function enforceRateLimit(
     request.headers.get("CF-Connecting-IP") ??
     request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ??
     "local";
-  const limiter = options.scope === "create-room"
-    ? env.CREATE_ROOM_RATE_LIMITER
-    : options.scope === "join-room"
-      ? env.JOIN_ROOM_RATE_LIMITER
-      : env.API_RATE_LIMITER;
+  const limiter =
+    options.scope === "create-room"
+      ? env.CREATE_ROOM_RATE_LIMITER
+      : options.scope === "join-room" || options.scope === "join-page"
+        ? env.JOIN_ROOM_RATE_LIMITER
+        : env.API_RATE_LIMITER;
+  if (!limiter) return null;
   const { success } = await limiter.limit({
     key: `ytm-party:${options.scope}:${clientAddress}`,
   });

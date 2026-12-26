@@ -6,17 +6,16 @@ type FeedbackToastProps = {
   onDismiss: () => void;
 };
 
-export function FeedbackToast({
-  feedback,
-  onDismiss,
-}: FeedbackToastProps) {
+export function FeedbackToast({ feedback, onDismiss }: FeedbackToastProps) {
   const dismissRef = useRef(onDismiss);
   dismissRef.current = onDismiss;
 
+  // Reset the auto-dismiss timer on every new toast ID, even when two
+  // consecutive actions emit the same message (e.g. removing two songs).
   useEffect(() => {
     const timeoutId = window.setTimeout(() => dismissRef.current(), 3_000);
     return () => window.clearTimeout(timeoutId);
-  }, [feedback.message]);
+  }, [feedback.id]);
 
   return (
     <div className="toast" role="status" aria-live="polite">

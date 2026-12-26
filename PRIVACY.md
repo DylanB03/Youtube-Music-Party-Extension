@@ -21,15 +21,15 @@ TogetherTune does not request your Google account identity, password, email, pay
 
 Party data is used only to create rooms, authenticate participants, synchronize playback, manage the shared queue, enforce party permissions, prevent abuse, and diagnose service failures. Display names, playback details, the queue, roles, permissions, and synchronization status are shared with other people who possess the same party invite.
 
-The backend runs on Cloudflare Workers, Durable Objects, and KV. Cloudflare processes data as the infrastructure service provider needed to deliver TogetherTune. See [Cloudflare's Privacy Policy](https://www.cloudflare.com/privacypolicy/).
+The backend runs on Cloudflare Workers and SQLite-backed Durable Objects, with native Cloudflare rate limiting (and an optional read-only KV fallback for legacy invite codes). Cloudflare processes data as the infrastructure service provider needed to deliver TogetherTune. See [Cloudflare's Privacy Policy](https://www.cloudflare.com/privacypolicy/).
 
 We do not transfer user data for advertising, credit decisions, data brokerage, or unrelated purposes. Human access is limited to cases where a user requests support, access is necessary to investigate abuse or a security incident, access is required by law, or data has been aggregated and anonymized for internal operations.
 
 ## Storage and retention
 
-- Active party room data and participant tokens are deleted no later than 24 hours after room creation. An abandoned room normally expires after one hour of inactivity.
-- Invite mappings expire within 24 hours and are deleted when the corresponding room expires.
-- Application rate-limit records derived from network addresses expire after approximately two minutes.
+- Active party room data and participant tokens are kept in ephemeral, zero-KV SQLite Durable Object storage. Room storage is deleted immediately when all participants leave, after 30 minutes of inactivity when no tracks are queued or playing, after one hour of inactivity with no connected participants, and no later than 24 hours after room creation.
+- Rooms are addressed directly by invite code in SQLite storage without writing to KV, so invites stop resolving as soon as the room's storage is deleted on expiration or when all participants leave (any legacy KV invite mappings expire within 24 hours).
+- Short-lived abuse-prevention rate limits derived from network addresses use Cloudflare's native 60-second fixed-window rate limits.
 - Reconnection credentials and pending invite codes remain in Chrome local storage until you leave, the extension detects expiration and clears them, you clear extension data, or you uninstall the extension.
 - Cloudflare may retain operational request logs according to the Cloudflare account configuration and its applicable policies.
 

@@ -25,7 +25,11 @@ export function nextPresenceAlarmAtMs(
     connectionCount > 0,
     lifecycle,
   );
-  const playbackPreparationDeadline = room.playbackPreparation?.deadlineAtMs;
+  const playbackPreparationDeadline =
+    room.playbackPreparation &&
+    room.playback.playbackId === room.playbackPreparation.playbackId
+      ? room.playbackPreparation.deadlineAtMs
+      : undefined;
   const hostDeadline = hostTransferAtMs(
     room,
     connectedParticipantIds,
@@ -48,12 +52,17 @@ export function hostTransferAtMs(
   if (
     room.hostDisconnectedAtMs === undefined ||
     connectedParticipantIds.has(room.hostParticipantId)
-  ) return undefined;
-  // With no replacement, scheduling a past deadline would repeatedly wake the
-  // object. A later guest connection will schedule this deadline again.
-  if (!room.participants.some(
-    (participant) => participant.participantId !== room.hostParticipantId &&
-      connectedParticipantIds.has(participant.participantId),
-  )) return undefined;
+  ) {
+    return undefined;
+  }
+  if (
+    !room.participants.some(
+      (participant) =>
+        participant.participantId !== room.hostParticipantId &&
+        connectedParticipantIds.has(participant.participantId),
+    )
+  ) {
+    return undefined;
+  }
   return room.hostDisconnectedAtMs + graceMs;
 }

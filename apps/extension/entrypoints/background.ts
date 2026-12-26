@@ -6,7 +6,8 @@ import { preparePendingInvite } from "../src/invite-coordinator";
 import { PartyApi } from "../src/party-api";
 import { PartyClient } from "../src/party-client";
 import {
-  registerPartyContextMenu,
+  bindPartyContextMenuListener,
+  ensurePartyContextMenu,
   updatePartyContextMenu,
 } from "../src/party-context-menu";
 import { PartyController } from "../src/party-controller";
@@ -14,6 +15,8 @@ import { PendingInviteStorage } from "../src/pending-invite-storage";
 import { SessionStorage } from "../src/session-storage";
 import { installSidePanelGating } from "../src/side-panel-gating";
 import { YouTubeMusicTabGateway } from "../src/tab-gateway";
+
+const RECONNECT_ALARM_NAME = "togethertune-reconnect";
 
 const partyApi = new PartyApi();
 const pendingInvites = new PendingInviteStorage();
@@ -34,6 +37,18 @@ const controller = new PartyController(
         );
         return response.ticket;
       },
+      {
+        onScheduleReconnectAlarm: (delayMs) => {
+          void browser.alarms
+            ?.create(RECONNECT_ALARM_NAME, {
+              when: Date.now() + Math.max(delayMs, 1_000),
+            })
+            ?.catch?.(() => undefined);
+        },
+        onClearReconnectAlarm: () => {
+          void browser.alarms?.clear(RECONNECT_ALARM_NAME)?.catch?.(() => undefined);
+        },
+      },
     ),
   (state) => {
     void updatePartyContextMenu(state);
@@ -48,39 +63,57 @@ const controller = new PartyController(
 
 export default defineBackground(() => {
   const initialized = controller.initialize();
-  // Initialization starts immediately, before any event can replace or leave
-  // the saved session. Menu/panel setup must not delay restoration.
   void initialized.catch(() => undefined);
-  void initializeBackground();
 
-  browser.runtime.onMessage.addListener((message: ExtensionRequest, sender, sendResponse) => {
-    const bypassRestore = message.type === "party.prepareInvite" ||
-      message.type === "party.create" || message.type === "party.join" ||
-      message.type === "party.leave";
-    const response = bypassRestore
-      ? handleMessage(message, sender)
-      : initialized.then(() => handleMessage(message, sender));
-    void response
-      .then((data) => sendResponse(ok(data)))
-      .catch((caught: Error) => sendResponse(error(caught.message)));
-    return true;
-  });
-
-  browser.commands.onCommand.addListener((command) => {
-    if (command === "rejoin-playback") {
-      void controller.joinPlayback().catch(() => undefined);
-    }
-  });
-});
-
-async function initializeBackground(): Promise<void> {
-  await registerPartyContextMenu(async (tabId) => {
+  // Register ALL Chrome MV3 event listeners synchronously at top-level so
+  // wake-up events are never dropped while async initialization runs.
+  installSidePanelGating();
+  bindPartyContextMenuListener(async (tabId) => {
+    await initialized;
     await controller.addContextSong(tabId);
   });
 
-  await browser.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
-  installSidePanelGating();
-}
+  browser.runtime.onInstalled.addListener(() => {
+    void ensurePartyContextMenu();
+  });
+
+  browser.alarms?.onAlarm.addListener((alarm) => {
+    if (alarm.name !== RECONNECT_ALARM_NAME) return;
+    void initialized
+      .then(() => controller.retryReconnect())
+      .catch(() => undefined);
+  });
+
+  browser.runtime.onMessage.addListener(
+    (message: ExtensionRequest, sender, sendResponse) => {
+      const bypassRestore =
+        message.type === "party.prepareInvite" ||
+        message.type === "party.create" ||
+        message.type === "party.join" ||
+        message.type === "party.leave";
+      const response = bypassRestore
+        ? handleMessage(message, sender)
+        : initialized.then(() => handleMessage(message, sender));
+      void response
+        .then((data) => sendResponse(ok(data)))
+        .catch((caught: Error) => sendResponse(error(caught.message)));
+      return true;
+    },
+  );
+
+  browser.commands.onCommand.addListener((command) => {
+    if (command === "rejoin-playback") {
+      void initialized
+        .then(() => controller.joinPlayback())
+        .catch(() => undefined);
+    }
+  });
+
+  void ensurePartyContextMenu();
+  void browser.sidePanel
+    .setPanelBehavior({ openPanelOnActionClick: true })
+    .catch(() => undefined);
+});
 
 async function handleMessage(
   message: ExtensionRequest,
@@ -130,14 +163,32 @@ async function handleMessage(
     case "party.resumePlayback":
       return controller.resumePlayback();
 
+    case "party.bindCurrentTab":
+      return controller.bindCurrentTab();
+
+    case "party.hostPlayPause":
+      return controller.hostPlayPause(message.paused);
+
+    case "party.hostSeek":
+      return controller.hostSeek(message.positionSeconds);
+
     case "party.updatePermissions":
       return controller.updatePermissions(message.permissions);
+
+    case "party.kickParticipant":
+      return controller.kickParticipant(message.participantId);
+
+    case "party.transferHost":
+      return controller.transferHost(message.participantId);
 
     case "party.queueAdd":
       return controller.addTrack(message.track);
 
     case "party.queueRemove":
       return controller.removeQueueItem(message.queueItemId);
+
+    case "party.queueClear":
+      return controller.clearQueue();
 
     case "party.queueReorder":
       return controller.reorderQueue(message.queueItemIds);

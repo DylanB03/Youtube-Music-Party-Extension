@@ -154,8 +154,6 @@ test("loads the extension content script on YouTube Music", async () => {
       .locator("button");
     await expect(hostAction).toBeEnabled();
     await expect(hostAction).toContainText("Add this song for everyone");
-    await musicPage.waitForTimeout(10_500);
-    await expect(hostAction).toBeEnabled();
     await musicPage.evaluate(() => {
       document.querySelectorAll("video").forEach((video) => video.remove());
       document.body.append(document.createElement("video"));

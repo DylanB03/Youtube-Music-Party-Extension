@@ -13,14 +13,13 @@ export function createRoomAuth(
   participantId: string,
   participantToken: string,
 ): RoomAuth {
-  const auth: RoomAuth = {
+  return {
     participantTokens: {
       [participantId]: participantToken,
     },
     connectionTickets: {},
     operationResults: {},
   };
-  return auth;
 }
 
 export function issueConnectionTicket(
@@ -45,23 +44,43 @@ export function consumeConnectionTicket(
   ticket: string,
   nowMs: number,
 ): ConnectionTicket | null {
+  if (!ticket) return null;
   const details = auth.connectionTickets[ticket];
   delete auth.connectionTickets[ticket];
-  if (!details || details.expiresAtMs <= nowMs || !auth.participantTokens[details.participantId]) return null;
+  if (!details || details.expiresAtMs <= nowMs || !auth.participantTokens[details.participantId]) {
+    return null;
+  }
   return details;
+}
+
+export function operationResultKey(
+  participantId: string,
+  operationId: string,
+): string {
+  return `${participantId}:${operationId}`;
+}
+
+export function getOperationResult(
+  auth: RoomAuth,
+  participantId: string,
+  operationId: string,
+): OperationResult | undefined {
+  return auth.operationResults[operationResultKey(participantId, operationId)];
 }
 
 export function rememberOperationResult(
   auth: RoomAuth,
+  participantId: string,
   result: OperationResult,
   maximumResults = 256,
 ): void {
-  auth.operationResults[result.operationId] = result;
-  const operationIds = Object.keys(auth.operationResults);
-  const excessCount = operationIds.length - maximumResults;
+  const key = operationResultKey(participantId, result.operationId);
+  auth.operationResults[key] = result;
+  const keys = Object.keys(auth.operationResults);
+  const excessCount = keys.length - maximumResults;
   if (excessCount <= 0) return;
-  for (const operationId of operationIds.slice(0, excessCount)) {
-    delete auth.operationResults[operationId];
+  for (const staleKey of keys.slice(0, excessCount)) {
+    delete auth.operationResults[staleKey];
   }
 }
 
@@ -74,21 +93,24 @@ export function removeOrphanedParticipantTokens(
       removeParticipantAuth(auth, participantId);
     }
   }
-  // Also remove tickets orphaned before this cleanup policy was deployed.
   for (const [ticket, details] of Object.entries(auth.connectionTickets)) {
-    if (!activeParticipantIds.has(details.participantId)) delete auth.connectionTickets[ticket];
+    if (!activeParticipantIds.has(details.participantId)) {
+      delete auth.connectionTickets[ticket];
+    }
   }
 }
 
 export function removeParticipantAuth(auth: RoomAuth, participantId: string): void {
   delete auth.participantTokens[participantId];
   for (const [ticket, details] of Object.entries(auth.connectionTickets)) {
-    if (details.participantId === participantId) delete auth.connectionTickets[ticket];
+    if (details.participantId === participantId) {
+      delete auth.connectionTickets[ticket];
+    }
   }
 }
 
 function removeExpiredTickets(auth: RoomAuth, nowMs: number): void {
   for (const [ticket, details] of Object.entries(auth.connectionTickets)) {
-    if (details.expiresAtMs < nowMs) delete auth.connectionTickets[ticket];
+    if (details.expiresAtMs <= nowMs) delete auth.connectionTickets[ticket];
   }
 }

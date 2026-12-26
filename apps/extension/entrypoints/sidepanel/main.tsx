@@ -9,17 +9,19 @@ import { PartySetupCard } from "./party-setup-card";
 import { PermissionToggle } from "./permission-toggle";
 import { QueueCard } from "./queue-card";
 import { RoomHeader } from "./room-header";
-import { presentSyncStatus } from "./room-presentation";
+import { presentParticipantStatus } from "./room-presentation";
 import { usePendingInvite } from "./use-pending-invite";
 import { usePartySession } from "./use-party-session";
 
 function App() {
   const {
     view,
-    pendingAction,
+    isPending,
     feedback,
+    visibleSessionError,
     act,
     clearFeedback,
+    dismissSessionError,
     reportFeedback,
   } = usePartySession();
   const { pendingInvite, clearPendingInvite } = usePendingInvite();
@@ -27,8 +29,12 @@ function App() {
   const canSkip = isHost || view.state?.permissions.guestsCanSkip === true;
   const canReorderQueue =
     isHost || view.state?.permissions.guestsCanAddToQueue === true;
-  const canRemoveFromQueue =
+  const canRemoveAnyFromQueue =
     isHost || view.state?.permissions.guestsCanRemoveFromQueue === true;
+
+  const connectedListenerCount = view.state
+    ? view.state.participants.filter((p) => p.connected !== false).length
+    : null;
 
   async function updatePermissions(permissions: RoomPermissions) {
     await act(
@@ -45,15 +51,23 @@ function App() {
           <p className="eyebrow">TogetherTune</p>
           <h1>Listen together without passing the aux cord around.</h1>
           <p className="muted">
-            Create a room, share a code, and keep everyone on the same track.
+            Create a room, share a link or code, and keep everyone on the same track.
           </p>
         </section>
       ) : (
         <RoomHeader
           inviteCode={view.state?.inviteCode ?? "------"}
-          listenerCount={view.state?.participants.length ?? null}
+          listenerCount={connectedListenerCount}
           localSyncStatus={view.localSyncStatus}
-          pendingAction={pendingAction}
+          leaving={isPending("leave")}
+          bindingTab={isPending("bind-tab")}
+          onBindCurrentTab={() =>
+            void act(
+              "bind-tab",
+              { type: "party.bindCurrentTab" },
+              "Party bound to this YouTube Music tab.",
+            )
+          }
           onLeave={() =>
             void act("leave", { type: "party.leave" }, "You left the party.")
           }
@@ -66,11 +80,14 @@ function App() {
             <p className="label" id="invite-heading">
               Invite listeners
             </p>
-            <p className="room-invite-help">Share this room code to listen together.</p>
+            <p className="room-invite-help">
+              Share this room link or code to listen together.
+            </p>
           </div>
           <InviteCodeButton
             inviteCode={view.state?.inviteCode ?? "------"}
-            disabled={Boolean(pendingAction) || !view.state?.inviteCode}
+            inviteUrl={view.inviteUrl}
+            disabled={!view.state?.inviteCode}
             reportFeedback={reportFeedback}
           />
         </section>
@@ -90,10 +107,19 @@ function App() {
           </button>
         </div>
       ) : null}
-      {!feedback && view.lastError ? (
-        <p className="notice error" aria-live="polite">
-          {view.lastError}
-        </p>
+      {visibleSessionError && feedback?.kind !== "error" ? (
+        <div className="notice error dismissible-notice" role="alert">
+          <span>{visibleSessionError}</span>
+          <button
+            type="button"
+            aria-label="Dismiss session error"
+            onClick={dismissSessionError}
+          >
+            <svg aria-hidden="true" viewBox="0 0 24 24">
+              <path d="m7 7 10 10M17 7 7 17" />
+            </svg>
+          </button>
+        </div>
       ) : null}
       {view.state?.hostDisconnectedAtMs ? (
         <p className="notice warning" aria-live="polite">
@@ -104,7 +130,7 @@ function App() {
 
       {!view.roomId ? (
         <PartySetupCard
-          pendingAction={pendingAction}
+          isPending={isPending}
           pendingInvite={pendingInvite}
           act={act}
           clearPendingInvite={clearPendingInvite}
@@ -120,20 +146,26 @@ function App() {
           <NowPlayingCard
             state={view.state}
             localSyncStatus={view.localSyncStatus}
+            isHost={isHost}
             canSkip={canSkip}
-            pendingAction={pendingAction}
+            isPending={isPending}
             act={act}
           />
 
           <QueueCard
             state={view.state}
+            currentParticipantId={view.participantId}
+            isHost={isHost}
             canReorder={canReorderQueue}
-            canRemove={canRemoveFromQueue}
-            pendingAction={pendingAction}
+            canRemoveAny={canRemoveAnyFromQueue}
+            isPending={isPending}
             act={act}
           />
 
-          <section className="card section-card" aria-labelledby="participants-heading">
+          <section
+            className="card section-card"
+            aria-labelledby="participants-heading"
+          >
             <div className="section-heading">
               <h2 className="section-title" id="participants-heading">
                 Participants
@@ -144,27 +176,90 @@ function App() {
             </div>
             <ul className="participants">
               {view.state?.participants.map((participant) => {
-                const status = presentSyncStatus(participant.syncStatus);
+                const status = presentParticipantStatus(participant);
+                const isSelf = participant.participantId === view.participantId;
+                const canModerate = isHost && !isSelf;
+                const isOffline = participant.connected === false;
                 return (
-                  <li className="participant" key={participant.participantId}>
+                  <li
+                    className={`participant ${isOffline ? "offline" : ""}`}
+                    key={participant.participantId}
+                  >
                     <span className="participant-identity">
                       <span className="participant-avatar" aria-hidden="true">
                         {participant.displayName.trim().charAt(0).toUpperCase() ||
                           "?"}
                       </span>
                       <span className="participant-name">
-                        <strong>{participant.displayName}</strong>
+                        <strong>
+                          {participant.displayName}
+                          {isSelf ? " (You)" : ""}
+                        </strong>
                         <small>
                           {participant.role === "host" ? "Host" : "Listener"}
                         </small>
                       </span>
                     </span>
-                    <span
-                      className={`participant-status tone-${status.tone}`}
-                      title={status.label}
-                    >
-                      <span className="status-dot" aria-hidden="true" />
-                      <span>{status.label}</span>
+                    <span className="participant-trailing">
+                      <span
+                        className={`participant-status tone-${status.tone}`}
+                        title={status.label}
+                      >
+                        <span className="status-dot" aria-hidden="true" />
+                        <span>{status.label}</span>
+                      </span>
+                      {canModerate ? (
+                        <span className="participant-moderation">
+                          {!isOffline ? (
+                            <button
+                              className="icon-button subtle"
+                              type="button"
+                              disabled={isPending(
+                                `transfer:${participant.participantId}`,
+                              )}
+                              title={`Make ${participant.displayName} host`}
+                              aria-label={`Make ${participant.displayName} host`}
+                              onClick={() =>
+                                void act(
+                                  `transfer:${participant.participantId}`,
+                                  {
+                                    type: "party.transferHost",
+                                    participantId: participant.participantId,
+                                  },
+                                  `${participant.displayName} is now the host.`,
+                                )
+                              }
+                            >
+                              <svg aria-hidden="true" viewBox="0 0 24 24">
+                                <path d="m4 17 2-9 6 4 6-4 2 9H4Z" />
+                              </svg>
+                            </button>
+                          ) : null}
+                          <button
+                            className="icon-button danger"
+                            type="button"
+                            disabled={isPending(
+                              `kick:${participant.participantId}`,
+                            )}
+                            title={`Remove ${participant.displayName}`}
+                            aria-label={`Remove ${participant.displayName} from party`}
+                            onClick={() =>
+                              void act(
+                                `kick:${participant.participantId}`,
+                                {
+                                  type: "party.kickParticipant",
+                                  participantId: participant.participantId,
+                                },
+                                `Removed ${participant.displayName} from the party.`,
+                              )
+                            }
+                          >
+                            <svg aria-hidden="true" viewBox="0 0 24 24">
+                              <path d="m7 7 10 10M17 7 7 17" />
+                            </svg>
+                          </button>
+                        </span>
+                      ) : null}
                     </span>
                   </li>
                 );
@@ -187,9 +282,9 @@ function App() {
                 <PermissionToggle
                   label="Allow guests to add songs"
                   checked={view.state.permissions.guestsCanAddToQueue}
-                  disabled={Boolean(pendingAction)}
+                  disabled={isPending("permissions")}
                   onChange={(guestsCanAddToQueue) =>
-                    updatePermissions({
+                    void updatePermissions({
                       ...view.state!.permissions,
                       guestsCanAddToQueue,
                     })
@@ -198,20 +293,20 @@ function App() {
                 <PermissionToggle
                   label="Allow guests to skip songs"
                   checked={view.state.permissions.guestsCanSkip}
-                  disabled={Boolean(pendingAction)}
+                  disabled={isPending("permissions")}
                   onChange={(guestsCanSkip) =>
-                    updatePermissions({
+                    void updatePermissions({
                       ...view.state!.permissions,
                       guestsCanSkip,
                     })
                   }
                 />
                 <PermissionToggle
-                  label="Allow guests to remove songs"
+                  label="Allow guests to remove any song"
                   checked={view.state.permissions.guestsCanRemoveFromQueue}
-                  disabled={Boolean(pendingAction)}
+                  disabled={isPending("permissions")}
                   onChange={(guestsCanRemoveFromQueue) =>
-                    updatePermissions({
+                    void updatePermissions({
                       ...view.state!.permissions,
                       guestsCanRemoveFromQueue,
                     })

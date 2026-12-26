@@ -1,7 +1,4 @@
-import type {
-  ParticipantState,
-  SyncStatus,
-} from "@ytm-party/shared";
+import type { ParticipantState, SyncStatus } from "@ytm-party/shared";
 
 export type StatusTone = "success" | "warning" | "danger" | "neutral";
 
@@ -33,18 +30,34 @@ export function presentSyncStatus(status: SyncStatus): StatusPresentation {
   }
 }
 
+export function presentParticipantStatus(
+  participant: ParticipantState,
+): StatusPresentation {
+  if (participant.connected === false) {
+    return { label: "Offline", tone: "neutral" };
+  }
+  return presentSyncStatus(participant.syncStatus);
+}
+
 export function summarizePartySync(
   participants: ParticipantState[],
 ): StatusPresentation {
-  if (participants.length === 0) {
+  const activeParticipants = participants.filter(
+    (participant) => participant.connected !== false,
+  );
+  if (activeParticipants.length === 0) {
     return { label: "Waiting for listeners", tone: "neutral" };
   }
 
-  if (participants.every((participant) => participant.syncStatus === "in_sync")) {
+  if (
+    activeParticipants.every(
+      (participant) => participant.syncStatus === "in_sync",
+    )
+  ) {
     return { label: "Everyone in sync", tone: "success" };
   }
 
-  const needingAttention = participants.filter(
+  const needingAttention = activeParticipants.filter(
     (participant) =>
       participant.syncStatus === "out_of_sync" ||
       participant.syncStatus === "track_unavailable" ||
@@ -57,22 +70,17 @@ export function summarizePartySync(
     };
   }
 
-  const reconnecting = participants.filter(
+  const reconnecting = activeParticipants.filter(
     (participant) => participant.syncStatus === "reconnecting",
   ).length;
   if (reconnecting > 0) {
     return {
-      label: listenerSummary(
-        reconnecting,
-        "is",
-        "are",
-        "reconnecting",
-      ),
+      label: listenerSummary(reconnecting, "is", "are", "reconnecting"),
       tone: "warning",
     };
   }
 
-  const waiting = participants.filter((participant) =>
+  const waiting = activeParticipants.filter((participant) =>
     ["not_joined", "ready_to_join", "ready_to_resume"].includes(
       participant.syncStatus,
     ),
@@ -84,16 +92,11 @@ export function summarizePartySync(
     };
   }
 
-  const syncing = participants.filter(
+  const syncing = activeParticipants.filter(
     (participant) => participant.syncStatus === "navigating",
   ).length;
   return {
-    label: listenerSummary(
-      Math.max(syncing, 1),
-      "is",
-      "are",
-      "syncing",
-    ),
+    label: listenerSummary(Math.max(syncing, 1), "is", "are", "syncing"),
     tone: "warning",
   };
 }

@@ -42,6 +42,15 @@ let playbackRateResetTimer: number | null = null;
 
 const MEDIA_READY_TIMEOUT_MS = 8_000;
 const MEDIA_SEEK_TIMEOUT_MS = 2_000;
+const MAX_SCHEDULED_START_DELAY_MS = 15_000;
+
+export function getLastVerifiedVideoId(): string | null {
+  return lastPagePlayerTrack?.videoId ?? null;
+}
+
+export function isLocalEventSuppressed(): boolean {
+  return shouldSuppressLocalEvents();
+}
 
 export async function applyPlayback(
   playback: PartyPlaybackState,
@@ -49,7 +58,7 @@ export async function applyPlayback(
 ): Promise<PlaybackApplicationResult> {
   signal?.throwIfAborted();
   activePlaybackApplications += 1;
-  suppressLocalEventsUntilMs = Date.now() + 2500;
+  suppressLocalEventsUntilMs = Date.now() + 2_500;
 
   try {
     resetPlaybackRate();
@@ -60,7 +69,7 @@ export async function applyPlayback(
 
     await loadTrack(playback.track.videoId, signal);
 
-    const media = await waitForMedia(signal);
+    let media = await waitForMedia(signal);
     signal?.throwIfAborted();
     if (shouldPauseForPlaybackApplication(playback)) {
       media.pause();
@@ -73,20 +82,26 @@ export async function applyPlayback(
     );
     if (playback.paused) {
       return "applied";
-    } else {
-      const startDelayMs = playback.effectiveAtMs - Date.now();
-      if (startDelayMs > 0) {
-        await delay(startDelayMs, signal);
-      }
-      if (Date.now() - playback.effectiveAtMs > DRIFT_IGNORE_SECONDS * 1_000) {
-        await seekMedia(
-          media,
-          currentPlaybackPositionSeconds(playback, Date.now()),
-          signal,
-        );
-      }
-      await ensureMediaPlaying(media, undefined, signal);
     }
+
+    const rawStartDelayMs = playback.effectiveAtMs - Date.now();
+    if (rawStartDelayMs > 0) {
+      await delay(
+        Math.min(rawStartDelayMs, MAX_SCHEDULED_START_DELAY_MS),
+        signal,
+      );
+    }
+    if (media.isConnected === false) {
+      media = await waitForMedia(signal);
+    }
+    if (Date.now() - playback.effectiveAtMs > DRIFT_IGNORE_SECONDS * 1_000) {
+      await seekMedia(
+        media,
+        currentPlaybackPositionSeconds(playback, Date.now()),
+        signal,
+      );
+    }
+    await ensureMediaPlaying(media, undefined, signal);
     return "applied";
   } finally {
     activePlaybackApplications = Math.max(0, activePlaybackApplications - 1);
@@ -101,10 +116,15 @@ export async function adjustPlaybackRate(
 ): Promise<void> {
   const media = await waitForMedia(signal);
   signal?.throwIfAborted();
-  resetPlaybackRate();
+  if (playbackRateResetTimer !== null) {
+    window.clearTimeout(playbackRateResetTimer);
+    playbackRateResetTimer = null;
+  }
   const safeRate = Math.max(0.9, Math.min(1.1, playbackRate));
   media.preservesPitch = true;
-  media.playbackRate = safeRate;
+  if (Math.abs(media.playbackRate - safeRate) > 0.001) {
+    media.playbackRate = safeRate;
+  }
   if (safeRate === 1 || durationMs <= 0) return;
 
   playbackRateResetTimer = window.setTimeout(() => {
@@ -135,6 +155,7 @@ export function observePlayback(listener: Listener): () => void {
     const onPlay = () => emit("local.play");
     const onPause = () => emit("local.pause");
     const latchNearEnd = () => {
+      if (typeof media.readyState === "number" && media.readyState < 1) return;
       const playback = readPlaybackState(lastPagePlayerTrack);
       if (isNearTrackEnd(playback)) nearNaturalEndLatch = true;
     };
@@ -160,7 +181,7 @@ export function observePlayback(listener: Listener): () => void {
     const onError = () => emit("local.interruption");
     const onTimeUpdate = () => {
       latchNearEnd();
-      if (Date.now() - lastProgressAtMs < 2000) return;
+      if (Date.now() - lastProgressAtMs < 2_000) return;
       lastProgressAtMs = Date.now();
       emit("local.progress");
     };
@@ -191,7 +212,14 @@ export function observePlayback(listener: Listener): () => void {
     pollInFlight = true;
     try {
       const pagePlayerTrack = await getPagePlayerTrack();
-      if (pagePlayerTrack) lastPagePlayerTrack = pagePlayerTrack;
+      if (pagePlayerTrack) {
+        lastPagePlayerTrack = pagePlayerTrack;
+      } else if (
+        typeof location !== "undefined" &&
+        !new URL(location.href).searchParams.get("v")
+      ) {
+        lastPagePlayerTrack = null;
+      }
 
       const media = findMediaElement();
       if (media && media !== observedMedia) {
@@ -224,7 +252,6 @@ export function observePlayback(listener: Listener): () => void {
       lastInterruption = playback.interruption;
     } catch {
       // The page bridge can be unavailable briefly while YouTube Music boots.
-      // Media event listeners continue using the last verified player video ID.
     } finally {
       pollInFlight = false;
     }
@@ -264,7 +291,14 @@ export function getAdapterDiagnostics(
 export async function getPlaybackState(): Promise<LocalPlaybackState> {
   try {
     const pagePlayerTrack = await getPagePlayerTrack();
-    if (pagePlayerTrack) lastPagePlayerTrack = pagePlayerTrack;
+    if (pagePlayerTrack) {
+      lastPagePlayerTrack = pagePlayerTrack;
+    } else if (
+      typeof location !== "undefined" &&
+      !new URL(location.href).searchParams.get("v")
+    ) {
+      lastPagePlayerTrack = null;
+    }
   } catch {
     // Fall back to the URL until the page-owned player API is ready.
   }
@@ -284,7 +318,10 @@ function resetPlaybackRate(): void {
   if (media && media.playbackRate !== 1) media.playbackRate = 1;
 }
 
-async function waitForPlayableMedia(media: HTMLMediaElement, signal?: AbortSignal): Promise<void> {
+async function waitForPlayableMedia(
+  media: HTMLMediaElement,
+  signal?: AbortSignal,
+): Promise<void> {
   signal?.throwIfAborted();
   if (media.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) return;
   await new Promise<void>((resolve, reject) => {
@@ -320,11 +357,18 @@ async function seekMedia(
   signal?: AbortSignal,
 ): Promise<void> {
   signal?.throwIfAborted();
-  const target = Math.max(0, positionSeconds);
+  const maxDuration =
+    Number.isFinite(media.duration) && media.duration > 0
+      ? Math.max(0, media.duration - 0.1)
+      : Number.POSITIVE_INFINITY;
+  const target = Math.min(Math.max(0, positionSeconds), maxDuration);
   if (Math.abs(media.currentTime - target) <= 0.02 && !media.seeking) return;
 
   await new Promise<void>((resolve, reject) => {
+    let settled = false;
     const finish = (error?: unknown) => {
+      if (settled) return;
+      settled = true;
       window.clearTimeout(timeout);
       media.removeEventListener("seeked", onSeeked);
       signal?.removeEventListener("abort", onAbort);

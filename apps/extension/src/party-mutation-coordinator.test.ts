@@ -43,4 +43,27 @@ describe("party mutation coordination", () => {
     await coordinator.execute({ sendOperation: nextSend } as unknown as PartyConnection, 1, skip);
     expect(nextSend.mock.calls[0]![0].expectedRevision).toBe(1);
   });
+
+  it("automatically retries stale_revision rejections using the server's latest revision", async () => {
+    const sendOperation = vi
+      .fn()
+      .mockResolvedValueOnce({
+        type: "operation.result",
+        operationId: "op-1",
+        accepted: false,
+        revision: 9,
+        error: { code: "stale_revision", message: "Room state changed." },
+      })
+      .mockResolvedValueOnce(accepted(10));
+    const coordinator = new PartyMutationCoordinator();
+    const result = await coordinator.execute(
+      { sendOperation } as unknown as PartyConnection,
+      7,
+      skip,
+    );
+    expect(result.accepted).toBe(true);
+    expect(sendOperation).toHaveBeenCalledTimes(2);
+    expect(sendOperation.mock.calls[0]![0].expectedRevision).toBe(7);
+    expect(sendOperation.mock.calls[1]![0].expectedRevision).toBe(9);
+  });
 });

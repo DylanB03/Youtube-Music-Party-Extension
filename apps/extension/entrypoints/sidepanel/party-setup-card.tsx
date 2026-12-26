@@ -1,31 +1,68 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import type { PendingInvite } from "@ytm-party/shared";
+import { browser } from "../../src/browser";
 import type { PartyAction } from "./use-party-session";
 
+const DISPLAY_NAME_STORAGE_KEY = "togethertune-display-name";
+const MAX_DISPLAY_NAME_LENGTH = 40;
+
 type PartySetupCardProps = {
-  pendingAction: string | null;
+  isPending: (actionName: string) => boolean;
   pendingInvite: PendingInvite | null;
   act: PartyAction;
   clearPendingInvite: () => Promise<boolean>;
 };
 
 export function PartySetupCard({
-  pendingAction,
+  isPending,
   pendingInvite,
   act,
   clearPendingInvite,
 }: PartySetupCardProps) {
   const [displayName, setDisplayName] = useState("Listener");
   const [inviteCode, setInviteCode] = useState("");
+  const busy = isPending("create") || isPending("join");
+
+  useEffect(() => {
+    void browser.storage.local
+      .get(DISPLAY_NAME_STORAGE_KEY)
+      .then((stored) => {
+        const saved = stored[DISPLAY_NAME_STORAGE_KEY];
+        if (typeof saved === "string" && saved.trim()) {
+          setDisplayName(saved.trim().slice(0, MAX_DISPLAY_NAME_LENGTH));
+        }
+      })
+      .catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     if (pendingInvite) setInviteCode(pendingInvite.inviteCode);
   }, [pendingInvite]);
 
-  async function joinParty(): Promise<void> {
+  function persistDisplayName(name: string): void {
+    const trimmed = name.trim().slice(0, MAX_DISPLAY_NAME_LENGTH);
+    if (!trimmed) return;
+    void browser.storage.local
+      .set({ [DISPLAY_NAME_STORAGE_KEY]: trimmed })
+      .catch(() => undefined);
+  }
+
+  async function createParty(): Promise<void> {
+    persistDisplayName(displayName);
+    await act(
+      "create",
+      { type: "party.create", displayName },
+      "Party created. Share the link or code when you are ready.",
+    );
+  }
+
+  async function joinParty(event?: FormEvent): Promise<void> {
+    event?.preventDefault();
+    if (inviteCode.trim().length === 0) return;
+    persistDisplayName(displayName);
     const joined = await act(
       "join",
-      { type: "party.join", inviteCode, displayName },
+      { type: "party.join", inviteCode: inviteCode.trim(), displayName },
       "Joined the party. Playback will wait for you.",
     );
     if (joined && pendingInvite) await clearPendingInvite();
@@ -47,7 +84,8 @@ export function PartySetupCard({
           </div>
           <button
             className="quiet compact"
-            disabled={Boolean(pendingAction)}
+            type="button"
+            disabled={busy}
             onClick={() => void clearPendingInvite()}
           >
             Clear
@@ -57,37 +95,39 @@ export function PartySetupCard({
       <label>
         Display name
         <input
+          maxLength={MAX_DISPLAY_NAME_LENGTH}
+          placeholder="Your name"
           value={displayName}
           onChange={(event) => setDisplayName(event.target.value)}
         />
       </label>
       <button
         className="primary"
-        disabled={Boolean(pendingAction)}
-        onClick={() =>
-          void act(
-            "create",
-            { type: "party.create", displayName },
-            "Party created. Share the invite when you are ready.",
-          )
-        }
+        type="button"
+        disabled={busy}
+        onClick={() => void createParty()}
       >
-        {pendingAction === "create" ? "Creating..." : "Create party"}
+        {isPending("create") ? "Creating..." : "Create party"}
       </button>
-      <div className="join-row">
+      <form className="join-row" onSubmit={(event) => void joinParty(event)}>
         <input
           aria-label="Party invite code"
+          maxLength={16}
           placeholder="Short code"
           value={inviteCode}
-          onChange={(event) => setInviteCode(event.target.value.toUpperCase())}
+          onChange={(event) =>
+            setInviteCode(
+              event.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ""),
+            )
+          }
         />
         <button
-          disabled={Boolean(pendingAction) || inviteCode.trim().length === 0}
-          onClick={() => void joinParty()}
+          type="submit"
+          disabled={busy || inviteCode.trim().length === 0}
         >
-          {pendingAction === "join" ? "Joining..." : "Join"}
+          {isPending("join") ? "Joining..." : "Join"}
         </button>
-      </div>
+      </form>
       <p className="privacy-note">
         Creating or joining a party shares your display name and current playback
         and queue details with party members through our Cloudflare-hosted service.{" "}

@@ -8,8 +8,10 @@ import {
   type PartyRoomState,
   type RoomPermissions,
   type SyncStatus,
+  type TabSyncTarget,
   type Track,
 } from "@ytm-party/shared";
+import { apiUrl } from "./config";
 import {
   localToPartyPlayback,
   playbackKey,
@@ -65,6 +67,7 @@ type TabGatewayPort = {
     tabId?: number,
     signal?: AbortSignal,
   ): Promise<void>;
+  setSyncTarget?(target: TabSyncTarget | null, tabId?: number): Promise<void>;
   getContextSong(tabId?: number): Promise<Track | null>;
   resolvePartyTabId(preferredTabId?: number): Promise<number | null>;
 };
@@ -77,9 +80,10 @@ type PendingAutoAdvance = {
 
 const AUTO_ADVANCE_EVENT_SUPPRESSION_MS = 15_000;
 const EXTERNAL_NAV_DEFER_MS = 1_500;
-const LOCAL_DRIFT_MONITOR_INTERVAL_MS = 500;
-const LOCAL_DRIFT_CORRECTION_COOLDOWN_MS = 750;
+const LOCAL_DRIFT_MONITOR_INTERVAL_MS = 1_000;
+const LOCAL_DRIFT_CORRECTION_COOLDOWN_MS = 2_000;
 const PLAYBACK_FAILURES_BEFORE_MANUAL_RECOVERY = 3;
+const HOST_SELF_ECHO_WINDOW_MS = 3_000;
 
 export class PartyController {
   private session: ActiveSession | null = null;
@@ -90,6 +94,9 @@ export class PartyController {
   private pendingAutoAdvance: PendingAutoAdvance | null = null;
   private hostRequeueInFlight = false;
   private hostResumeInFlight = false;
+  private lastHostSentTrackId: string | null = null;
+  private lastHostSentPaused: boolean | null = null;
+  private lastHostSentAtMs = 0;
   private externalNavTimer: ReturnType<typeof setTimeout> | null = null;
   private localDriftMonitorTimer: ReturnType<typeof setInterval> | null = null;
   private localDriftMonitorInFlight = false;
@@ -118,10 +125,29 @@ export class PartyController {
   async initialize(): Promise<void> {
     const generation = this.sessionGeneration;
     const saved = await this.storage.load();
-    if (!saved || this.session || generation !== this.sessionGeneration) return;
-    const tabId = saved.partyTabId != null
-      ? await this.tabs.resolvePartyTabId(saved.partyTabId) : null;
-    if (this.session || generation !== this.sessionGeneration) return;
+    if (!saved) return;
+    const currentAfterLoad = this.session as ActiveSession | null;
+    if (currentAfterLoad || generation !== this.sessionGeneration) {
+      if (currentAfterLoad?.roomId !== saved.roomId) {
+        void this.api
+          .leaveRoom(saved.roomId, saved.participantId, saved.participantToken)
+          .catch(() => undefined);
+      }
+      return;
+    }
+    const tabId =
+      saved.partyTabId != null
+        ? await this.tabs.resolvePartyTabId(saved.partyTabId)
+        : null;
+    const currentAfterTab = this.session as ActiveSession | null;
+    if (currentAfterTab || generation !== this.sessionGeneration) {
+      if (currentAfterTab?.roomId !== saved.roomId) {
+        void this.api
+          .leaveRoom(saved.roomId, saved.participantId, saved.participantToken)
+          .catch(() => undefined);
+      }
+      return;
+    }
     this.partyTabId = tabId;
     await this.connect({
       ...saved,
@@ -130,9 +156,15 @@ export class PartyController {
     });
   }
 
+  retryReconnect(): void {
+    this.session?.client.retryReconnectNow?.();
+  }
+
   async createParty(displayName: string): Promise<SessionView> {
     const generation = ++this.sessionGeneration;
     this.terminalError = undefined;
+    await this.leavePreviousSessionRemotely();
+    if (generation !== this.sessionGeneration) return this.getView();
     const tabId = await this.tabs.resolvePartyTabId();
     if (generation !== this.sessionGeneration) return this.getView();
     this.partyTabId = tabId;
@@ -146,11 +178,9 @@ export class PartyController {
     };
     const created = await this.api.createRoom(displayName, initialPlayback);
     if (generation !== this.sessionGeneration) {
-      void this.api.leaveRoom(
-        created.roomId,
-        created.participantId,
-        created.participantToken,
-      ).catch(() => undefined);
+      void this.api
+        .leaveRoom(created.roomId, created.participantId, created.participantToken)
+        .catch(() => undefined);
       return this.getView();
     }
     await this.connect({
@@ -167,16 +197,16 @@ export class PartyController {
   async joinParty(inviteCode: string, displayName: string): Promise<SessionView> {
     const generation = ++this.sessionGeneration;
     this.terminalError = undefined;
+    await this.leavePreviousSessionRemotely();
+    if (generation !== this.sessionGeneration) return this.getView();
     const tabId = await this.tabs.resolvePartyTabId();
     if (generation !== this.sessionGeneration) return this.getView();
     this.partyTabId = tabId;
     const joined = await this.api.joinRoom(inviteCode, displayName);
     if (generation !== this.sessionGeneration) {
-      void this.api.leaveRoom(
-        joined.roomId,
-        joined.participantId,
-        joined.participantToken,
-      ).catch(() => undefined);
+      void this.api
+        .leaveRoom(joined.roomId, joined.participantId, joined.participantToken)
+        .catch(() => undefined);
       return this.getView();
     }
     await this.connect({
@@ -193,8 +223,7 @@ export class PartyController {
   async leaveParty(): Promise<SessionView> {
     this.sessionGeneration += 1;
     const session = this.session;
-    // Start remote cleanup while the credentials are still available, but
-    // never let network or room state gate the user's local escape hatch.
+    const previousTabId = this.partyTabId;
     const remoteLeave = session
       ? this.api
           .leaveRoom(
@@ -211,15 +240,45 @@ export class PartyController {
     this.terminalError = undefined;
     this.partyTabId = null;
     this.mutations.reset();
+    if (previousTabId !== null) {
+      void this.tabs.setSyncTarget?.(null, previousTabId);
+    }
     this.publishState();
     await Promise.all([this.storage.clear(), cancellation]);
     void remoteLeave;
     return this.getView();
   }
 
+  async bindCurrentTab(): Promise<SessionView> {
+    const session = this.requireSession();
+    const activeTabId = await this.tabs.resolvePartyTabId();
+    if (this.session !== session) return this.getView();
+    if (activeTabId === null) {
+      throw new Error("Switch to a YouTube Music tab first.");
+    }
+    const previousTabId = this.partyTabId;
+    if (previousTabId !== null && previousTabId !== activeTabId) {
+      void this.tabs.setSyncTarget?.(null, previousTabId);
+      await this.playback.reset();
+    }
+    if (this.session !== session) return this.getView();
+    this.partyTabId = activeTabId;
+    await this.storage.save({
+      roomId: session.roomId,
+      participantId: session.participantId,
+      participantToken: session.participantToken,
+      displayName: session.displayName,
+      localSyncStatus: session.localSyncStatus,
+      partyTabId: activeTabId,
+    });
+    this.pushTabSyncTarget(session);
+    this.publishState();
+    return this.getView();
+  }
+
   async joinPlayback(): Promise<SessionView> {
     const session = this.requireSession();
-    if (!await this.bindPlaybackTab(session)) return this.getView();
+    if (!(await this.bindPlaybackTab(session))) return this.getView();
     const result = await this.playback.apply(session, this.partyTabId ?? undefined);
     if (this.session !== session) return this.getView();
     this.reportPreparedPlaybackReady(session.state, result);
@@ -230,11 +289,17 @@ export class PartyController {
         this.clearAutoAdvanceAfterCanonicalApply(session.state, result);
       }
       await this.setLocalSyncStatus("in_sync");
-    } else if (result === "out_of_sync" || result === "deferred") {
+    } else if (
+      result === "autoplay_blocked" ||
+      result === "out_of_sync" ||
+      result === "deferred"
+    ) {
       const message =
-        result === "deferred"
-          ? "YouTube Music is still buffering or playing an ad. Wait for the song to start, then try Rejoin playback."
-          : "The party track loaded, but YouTube Music did not start it in sync. Start the song in YouTube Music, then try Rejoin playback.";
+        result === "autoplay_blocked"
+          ? "Chrome blocked automatic playback. Interact with YouTube Music, then click Rejoin playback."
+          : result === "deferred"
+            ? "YouTube Music is still buffering or playing an ad. Wait for the song to start, then try Rejoin playback."
+            : "The party track loaded, but YouTube Music did not start it in sync. Start the song in YouTube Music, then try Rejoin playback.";
       session.lastError = message;
       await this.setLocalSyncStatus("out_of_sync");
       throw new Error(message);
@@ -254,7 +319,7 @@ export class PartyController {
     if (session.state?.hostParticipantId !== session.participantId) {
       return this.joinPlayback();
     }
-    if (!await this.bindPlaybackTab(session)) return this.getView();
+    if (!(await this.bindPlaybackTab(session))) return this.getView();
     if (!session.state?.queue.length) {
       session.lastError = "Add a song to the queue, then resume.";
       this.publishState();
@@ -263,6 +328,7 @@ export class PartyController {
 
     this.cancelDeferredExternalNavigation();
     this.hostResumeInFlight = true;
+    let appliedPlaybackKey: string | null = null;
     try {
       await this.skip();
       if (this.session !== session) return this.getView();
@@ -276,7 +342,9 @@ export class PartyController {
 
       await this.setLocalSyncStatus("navigating");
       this.resetHostCanonicalTracking(playback.track.videoId);
+      appliedPlaybackKey = playbackKey(playback);
       const result = await this.playback.apply(session, this.partyTabId ?? undefined);
+      if (this.session !== session) return this.getView();
       this.reportPreparedPlaybackReady(session.state, result);
       if (result === "applied") {
         await this.setLocalSyncStatus("in_sync");
@@ -291,6 +359,89 @@ export class PartyController {
         this.hostResumeInFlight = false;
       }
     }
+
+    // If the server released playbackPreparation while hostResumeInFlight was
+    // true (e.g. while awaiting storage.save), reconcile that missed release
+    // immediately so the host is never stranded paused at 0:00.
+    if (
+      this.session === session &&
+      session.localSyncStatus === "in_sync" &&
+      session.state?.playback.track &&
+      appliedPlaybackKey !== null &&
+      playbackKey(session.state.playback) !== appliedPlaybackKey
+    ) {
+      const releaseResult = await this.playback.reconcile(
+        session,
+        this.partyTabId ?? undefined,
+      );
+      if (this.session === session) {
+        await this.handlePlaybackResult(releaseResult);
+      }
+    }
+    return this.getView();
+  }
+
+  async hostPlayPause(paused: boolean): Promise<SessionView> {
+    const session = this.requireSession();
+    if (session.state?.hostParticipantId !== session.participantId) {
+      throw new Error("Only the host can pause or resume playback.");
+    }
+    if (!session.state.playback.track) {
+      throw new Error("Nothing is playing right now.");
+    }
+    const local = await this.tabs
+      .getPlayback(this.partyTabId ?? undefined)
+      .catch(() => null);
+    const track =
+      local?.track?.videoId === session.state.playback.track.videoId
+        ? local.track
+        : session.state.playback.track;
+    const positionSeconds =
+      local?.track?.videoId === session.state.playback.track.videoId
+        ? local.positionSeconds
+        : session.state.playback.positionSeconds;
+    const nextPlayback: PartyPlaybackState = {
+      track,
+      paused,
+      positionSeconds,
+      effectiveAtMs: Date.now() + session.client.clockOffsetMs,
+    };
+    await this.enqueueMutation((operationId, expectedRevision) => ({
+      type: "playback.host_state",
+      operationId,
+      playback: nextPlayback,
+      expectedRevision,
+    }));
+    if (this.session === session) {
+      await this.playback.apply(session, this.partyTabId ?? undefined);
+    }
+    return this.getView();
+  }
+
+  async hostSeek(positionSeconds: number): Promise<SessionView> {
+    const session = this.requireSession();
+    if (session.state?.hostParticipantId !== session.participantId) {
+      throw new Error("Only the host can seek playback.");
+    }
+    if (!session.state.playback.track) {
+      throw new Error("Nothing is playing right now.");
+    }
+    const clampedPosition = Math.max(0, positionSeconds);
+    const nextPlayback: PartyPlaybackState = {
+      track: session.state.playback.track,
+      paused: session.state.playback.paused,
+      positionSeconds: clampedPosition,
+      effectiveAtMs: Date.now() + session.client.clockOffsetMs,
+    };
+    await this.enqueueMutation((operationId, expectedRevision) => ({
+      type: "playback.host_state",
+      operationId,
+      playback: nextPlayback,
+      expectedRevision,
+    }));
+    if (this.session === session) {
+      await this.playback.apply(session, this.partyTabId ?? undefined);
+    }
     return this.getView();
   }
 
@@ -299,6 +450,24 @@ export class PartyController {
       type: "permissions.update",
       operationId,
       permissions,
+      expectedRevision,
+    }));
+  }
+
+  async kickParticipant(targetParticipantId: string): Promise<SessionView> {
+    return this.enqueueMutation((operationId, expectedRevision) => ({
+      type: "participant.kick",
+      operationId,
+      targetParticipantId,
+      expectedRevision,
+    }));
+  }
+
+  async transferHost(targetParticipantId: string): Promise<SessionView> {
+    return this.enqueueMutation((operationId, expectedRevision) => ({
+      type: "host.transfer",
+      operationId,
+      targetParticipantId,
       expectedRevision,
     }));
   }
@@ -317,6 +486,14 @@ export class PartyController {
       type: "queue.remove",
       operationId,
       queueItemId,
+      expectedRevision,
+    }));
+  }
+
+  async clearQueue(): Promise<SessionView> {
+    return this.enqueueMutation((operationId, expectedRevision) => ({
+      type: "queue.clear",
+      operationId,
       expectedRevision,
     }));
   }
@@ -353,9 +530,11 @@ export class PartyController {
 
   async handleContentReady(tabId?: number): Promise<void> {
     if (!this.adoptOrMatchesPartyTab(tabId)) return;
-    const status = this.session?.localSyncStatus;
+    const session = this.session;
+    if (!session) return;
+    this.pushTabSyncTarget(session);
+    const status = session.localSyncStatus;
     if (status !== "navigating" && status !== "in_sync") return;
-    const session = this.requireSession();
     const result = await this.playback.apply(session, this.partyTabId ?? undefined);
     if (this.session !== session) return;
     if (session.state?.hostParticipantId === session.participantId) {
@@ -387,14 +566,29 @@ export class PartyController {
   }
 
   getView(): SessionView {
+    const inviteCode = this.session?.state?.inviteCode;
     return {
       roomId: this.session?.roomId ?? null,
+      inviteUrl: inviteCode ? apiUrl(`/join/${encodeURIComponent(inviteCode)}`) : undefined,
+      partyTabId: this.partyTabId,
       participantId: this.session?.participantId ?? null,
       displayName: this.session?.displayName ?? null,
       localSyncStatus: this.session?.localSyncStatus ?? "not_joined",
       state: this.session?.state ?? null,
       lastError: this.session?.lastError ?? this.terminalError,
     };
+  }
+
+  private async leavePreviousSessionRemotely(): Promise<void> {
+    const existing = this.session;
+    if (!existing) return;
+    const previousTabId = this.partyTabId;
+    if (previousTabId !== null) {
+      void this.tabs.setSyncTarget?.(null, previousTabId);
+    }
+    void this.api
+      .leaveRoom(existing.roomId, existing.participantId, existing.participantToken)
+      .catch(() => undefined);
   }
 
   private async enqueueMutation(
@@ -450,6 +644,7 @@ export class PartyController {
       type: "participant.status",
       syncStatus: credentials.localSyncStatus,
     });
+    this.pushTabSyncTarget(this.session);
     await this.storage.save(credentials);
   }
 
@@ -462,6 +657,7 @@ export class PartyController {
     session.state = state;
     this.mutations.observeRevision(state.revision);
     session.lastError = undefined;
+    this.pushTabSyncTarget(session);
 
     const playbackChanged = previousPlaybackKey !== playbackKey(state.playback);
     if (
@@ -473,9 +669,6 @@ export class PartyController {
         this.partyTabId ?? undefined,
       );
       if (this.session !== session) return;
-      // Snapshot handlers can overlap while YouTube Music is navigating. A
-      // result started for an older snapshot must not clear transition guards
-      // or change recovery state for the newer canonical song.
       if (playbackKey(session.state!.playback) !== playbackKey(state.playback)) {
         this.publishState();
         return;
@@ -498,19 +691,23 @@ export class PartyController {
     this.publishState();
   }
 
-  private async handleConnectionState(
-    state: ConnectionState,
-  ): Promise<void> {
+  private async handleConnectionState(state: ConnectionState): Promise<void> {
     const session = this.session;
     if (!session) return;
 
     if (state === "expired") {
+      const previousTabId = this.partyTabId;
       this.resetPlaybackRuntimeState();
       session.client.disconnect();
       this.session = null;
       this.partyTabId = null;
       this.mutations.reset();
-      this.terminalError = "This party has expired. Create or join another party.";
+      if (previousTabId !== null) {
+        void this.tabs.setSyncTarget?.(null, previousTabId);
+      }
+      this.terminalError =
+        session.lastError ??
+        "This party has expired. Create or join another party.";
       await this.storage.clear();
       this.publishState();
       return;
@@ -529,6 +726,7 @@ export class PartyController {
         session.lastError =
           "Could not reconnect to this party. Automatic retries will continue, or you can leave and start a new session.";
       }
+      this.pushTabSyncTarget(session);
       this.publishState();
       return;
     }
@@ -546,6 +744,7 @@ export class PartyController {
       type: "participant.status",
       syncStatus: session.localSyncStatus,
     });
+    this.pushTabSyncTarget(session);
     await this.storage.save({
       roomId: session.roomId,
       participantId: session.participantId,
@@ -561,9 +760,10 @@ export class PartyController {
     session: ActiveSession,
     event: LocalPlaybackEvent,
   ): Promise<void> {
-    // Ignore every transient native event until the authoritative next party
-    // track has actually been applied. Otherwise progress or duplicate ended
-    // events from YouTube Music's auto-next can skip multiple queued songs.
+    // Only an actively synchronized host controls room playback. A guest who
+    // was promoted to host while still `ready_to_join` or `out_of_sync` must
+    // never have their unrelated tab hijacked or skip the room's queue.
+    if (session.localSyncStatus !== "in_sync") return;
     if (this.shouldIgnoreHostEventDuringAutoAdvance()) return;
     if (
       event.playback.interruption ||
@@ -583,11 +783,6 @@ export class PartyController {
       this.hostCanonicalMaxPositionSeconds = event.playback.positionSeconds;
     }
     if (canonical) this.recordHostCanonicalProgress(event.playback, canonical);
-
-    // While waiting for the host to select Resume, their local playback is
-    // intentionally local-only: it must not advance the queue or overwrite the
-    // canonical playback state.
-    if (session.localSyncStatus === "ready_to_resume") return;
 
     if (event.type === "local.ended") {
       this.cancelDeferredExternalNavigation();
@@ -615,10 +810,6 @@ export class PartyController {
       return;
     }
 
-    // A wrong-track progress report without end-of-track evidence is commonly
-    // stale YouTube Music metadata just after a party navigation. Restore the
-    // current canonical song locally; advancing the shared queue here can
-    // consume every queued (or newly added) song in a loop.
     if (
       playbackDiverged &&
       event.type === "local.progress" &&
@@ -635,11 +826,7 @@ export class PartyController {
     }
 
     if (canonical && this.isExternalHostNavigation(event, canonical, previousLocal)) {
-      if (session.localSyncStatus === "in_sync") {
-        this.scheduleDeferredExternalNavigation();
-        return;
-      }
-      await this.handleHostExternalNavigation();
+      this.scheduleDeferredExternalNavigation();
       return;
     }
 
@@ -657,13 +844,6 @@ export class PartyController {
     await this.handleHostPlaybackEvent(event);
   }
 
-  // Detects the host manually switching to a different song outside the
-  // extension. Only `local.track_changed` qualifies: the adapter classifies an
-  // end-of-track transition (YouTube Music auto-advancing to its own next song)
-  // as `local.ended`, so a `track_changed` is always a deliberate mid-song
-  // switch. Reacting to play/seek/pause here would race the auto-advance, since
-  // YouTube Music fires `local.play` for its auto-next song before the poll can
-  // emit `local.ended`.
   private isExternalHostNavigation(
     event: LocalPlaybackEvent,
     canonical: PartyPlaybackState,
@@ -673,7 +853,10 @@ export class PartyController {
     if (this.pendingAutoAdvance) return false;
     const localTrack = event.playback.track;
     if (!localTrack || !canonical.track) return false;
-    if (previousLocal?.track?.videoId === canonical.track.videoId && isNearTrackEnd(previousLocal)) {
+    if (
+      previousLocal?.track?.videoId === canonical.track.videoId &&
+      isNearTrackEnd(previousLocal)
+    ) {
       return false;
     }
     return localTrack.videoId !== canonical.track.videoId;
@@ -684,14 +867,23 @@ export class PartyController {
     state: PartyRoomState,
   ): boolean {
     if (this.hostResumeInFlight || this.hostRequeueInFlight) return false;
+    // Do not echo-reconcile the host's own play/pause/seek snapshot back onto
+    // the host's player, which otherwise causes pitch glitches and input blackouts.
+    if (
+      state.hostParticipantId === session.participantId &&
+      !state.playbackPreparation &&
+      Date.now() - this.lastHostSentAtMs < HOST_SELF_ECHO_WINDOW_MS &&
+      state.playback.track?.videoId === this.lastHostSentTrackId &&
+      state.playback.paused === this.lastHostSentPaused
+    ) {
+      return false;
+    }
     if (
       session.localSyncStatus === "in_sync" ||
       session.localSyncStatus === "out_of_sync"
     ) {
       return true;
     }
-    // After a host requeue the party has no current track until the host resumes
-    // or adds a song. Apply server-selected playback in those cases.
     if (
       session.localSyncStatus === "ready_to_resume" &&
       state.playback.track !== null
@@ -740,6 +932,9 @@ export class PartyController {
     this.pendingAutoAdvance = null;
     this.hostRequeueInFlight = false;
     this.hostResumeInFlight = false;
+    this.lastHostSentTrackId = null;
+    this.lastHostSentPaused = null;
+    this.lastHostSentAtMs = 0;
     this.hostCanonicalMaxTrackId = null;
     this.hostCanonicalMaxPositionSeconds = 0;
     this.lastHostCanonicalPlayback = null;
@@ -775,6 +970,10 @@ export class PartyController {
     if (session.localSyncStatus !== "in_sync") return;
     if (session.state.hostParticipantId === session.participantId) return;
     if (!session.state.playback.track) return;
+    // Never poll tabs while the room is paused (unless preparing).
+    if (session.state.playback.paused && !session.state.playbackPreparation) {
+      return;
+    }
     if (
       Date.now() - this.lastLocalDriftCorrectionAtMs <
       LOCAL_DRIFT_CORRECTION_COOLDOWN_MS
@@ -790,7 +989,9 @@ export class PartyController {
         this.partyTabId ?? undefined,
       );
       if (this.session !== session) return;
-      if (playbackKey(session.state!.playback) !== playbackKey(state.playback)) return;
+      if (playbackKey(session.state!.playback) !== playbackKey(state.playback)) {
+        return;
+      }
       if (result !== "unchanged") {
         this.lastLocalDriftCorrectionAtMs = Date.now();
       }
@@ -834,9 +1035,6 @@ export class PartyController {
     const localTrackId = this.lastHostLocalPlayback?.track?.videoId;
     if (!localTrackId || localTrackId === canonical.track.videoId) return;
 
-    // Guard against the burst of deliberate events YouTube Music fires for a
-    // single manual track change (e.g. play + track_changed) enqueuing the
-    // requeue more than once during the in-flight round trip.
     if (this.hostRequeueInFlight) return;
     this.hostRequeueInFlight = true;
     try {
@@ -877,16 +1075,14 @@ export class PartyController {
     }
     if (!event.playback.track) return;
 
-    // Ignore play/pause/seek that reference a different track than the party's
-    // current song. These fire transiently when YouTube Music auto-advances at
-    // the end of a track (before the adapter emits `local.ended`) or right
-    // after a manual switch (before `local.track_changed`); promoting them to
-    // canonical host state would clobber the party with YouTube Music's own
-    // next song. Seeding an empty party (canonical track null) is still allowed.
     const canonicalTrack = this.session?.state?.playback.track;
     if (canonicalTrack && event.playback.track.videoId !== canonicalTrack.videoId) {
       return;
     }
+
+    this.lastHostSentTrackId = event.playback.track.videoId;
+    this.lastHostSentPaused = event.playback.paused;
+    this.lastHostSentAtMs = Date.now();
 
     await this.enqueueMutation((operationId, expectedRevision) => ({
       type: "playback.host_state",
@@ -939,7 +1135,9 @@ export class PartyController {
     const pending = this.pendingAutoAdvance;
     if (!pending) return;
     if (state.revision <= pending.revision) return;
-    if (result !== "applied" && result !== "unchanged" && result !== "correcting") return;
+    if (result !== "applied" && result !== "unchanged" && result !== "correcting") {
+      return;
+    }
     this.pendingAutoAdvance = null;
   }
 
@@ -991,9 +1189,7 @@ export class PartyController {
     }
   }
 
-  private async handlePlaybackResult(
-    result: PlaybackSyncResult,
-  ): Promise<void> {
+  private async handlePlaybackResult(result: PlaybackSyncResult): Promise<void> {
     const session = this.requireSession();
     if (
       result === "applied" ||
@@ -1013,14 +1209,16 @@ export class PartyController {
     if (result === "navigating") {
       this.resetPlaybackFailures();
       await this.setLocalSyncStatus("navigating");
+    } else if (result === "autoplay_blocked") {
+      session.lastError =
+        "Chrome blocked automatic playback. Interact with YouTube Music, then click Rejoin playback.";
+      await this.setLocalSyncStatus("out_of_sync");
     } else if (result === "out_of_sync") {
-      // A correct-track verification miss is recoverable. Keep the participant
-      // active so the drift monitor can retry instead of forcing a manual
-      // "Join playback" action. The room timeline remains authoritative while
-      // that individual player catches up.
-      this.recordPlaybackFailure();
-      if (session.localSyncStatus !== "in_sync") {
-        await this.setLocalSyncStatus("in_sync");
+      const failureCount = this.recordPlaybackFailure();
+      if (failureCount >= PLAYBACK_FAILURES_BEFORE_MANUAL_RECOVERY) {
+        session.lastError =
+          "Playback could not stay synchronized. Click Rejoin playback to resync.";
+        await this.setLocalSyncStatus("out_of_sync");
       }
     } else if (result === "track_unavailable") {
       const failureCount = this.recordPlaybackFailure();
@@ -1034,9 +1232,7 @@ export class PartyController {
   }
 
   private recordPlaybackFailure(): number {
-    const key = this.session?.state
-      ? playbackKey(this.session.state.playback)
-      : null;
+    const key = this.session?.state?.playback.track?.videoId ?? null;
     if (this.playbackFailureKey !== key) {
       this.playbackFailureKey = key;
       this.playbackFailureCount = 0;
@@ -1081,6 +1277,7 @@ export class PartyController {
     if (session.localSyncStatus === status) return;
     session.localSyncStatus = status;
     session.client.send({ type: "participant.status", syncStatus: status });
+    this.pushTabSyncTarget(session);
     await this.storage.save({
       roomId: session.roomId,
       participantId: session.participantId,
@@ -1092,23 +1289,49 @@ export class PartyController {
     this.publishState();
   }
 
-  // Only an explicit playback action may replace a missing binding. An
-  // unrelated tab's progress event is not consent to take over that tab.
+  private pushTabSyncTarget(session: ActiveSession): void {
+    if (this.partyTabId === null || !this.tabs.setSyncTarget) return;
+    const role =
+      session.state?.hostParticipantId === session.participantId
+        ? "host"
+        : "guest";
+    const target: TabSyncTarget = {
+      active: true,
+      role,
+      syncStatus: session.localSyncStatus,
+      playback: session.state?.playback ?? null,
+      preparingPlaybackId: session.state?.playbackPreparation?.playbackId ?? null,
+      serverClockOffsetMs: session.client.clockOffsetMs,
+    };
+    void this.tabs.setSyncTarget(target, this.partyTabId);
+  }
+
   private adoptOrMatchesPartyTab(tabId?: number): boolean {
     if (tabId == null) return true;
     return this.partyTabId === tabId;
   }
 
   private async bindPlaybackTab(session: ActiveSession): Promise<boolean> {
-    let tabId = this.partyTabId !== null
-      ? await this.tabs.resolvePartyTabId(this.partyTabId) : null;
+    let tabId =
+      this.partyTabId !== null
+        ? await this.tabs.resolvePartyTabId(this.partyTabId)
+        : null;
     if (this.session !== session) return false;
     if (tabId === null) tabId = await this.tabs.resolvePartyTabId();
     if (this.session !== session) return false;
-    if (tabId === null) throw new Error("Open YouTube Music, then Rejoin playback.");
-    if (tabId !== this.partyTabId) await this.playback.reset();
+    if (tabId === null) {
+      throw new Error("Open YouTube Music, then Rejoin playback.");
+    }
+    const previousTabId = this.partyTabId;
+    if (tabId !== previousTabId) {
+      if (previousTabId !== null) {
+        void this.tabs.setSyncTarget?.(null, previousTabId);
+      }
+      await this.playback.reset();
+    }
     if (this.session !== session) return false;
     this.partyTabId = tabId;
+    this.pushTabSyncTarget(session);
     await this.storage.save({
       roomId: session.roomId,
       participantId: session.participantId,

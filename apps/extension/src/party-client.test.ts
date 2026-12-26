@@ -18,7 +18,10 @@ class FakeWebSocket {
   private readonly listeners = new Map<SocketEvent, SocketListener[]>();
   readyState = FakeWebSocket.CONNECTING;
 
-  constructor(readonly url: string) {
+  constructor(
+    readonly url: string,
+    readonly protocols?: string | string[],
+  ) {
     FakeWebSocket.instances.push(this);
   }
 
@@ -30,6 +33,12 @@ class FakeWebSocket {
 
   send(message: string): void {
     this.sentMessages.push(message);
+  }
+
+  receive(data: string): void {
+    for (const listener of this.listeners.get("message") ?? []) {
+      listener({ data } as MessageEvent);
+    }
   }
 
   close(code = 1000, reason = ""): void {
@@ -45,7 +54,7 @@ class FakeWebSocket {
   }
 }
 
-describe("PartyClient clock synchronization", () => {
+describe("PartyClient clock synchronization, keepalive, and auth", () => {
   afterEach(() => {
     FakeWebSocket.instances.length = 0;
     vi.useRealTimers();
@@ -53,48 +62,91 @@ describe("PartyClient clock synchronization", () => {
     vi.restoreAllMocks();
   });
 
-  it("refreshes the clock within Chrome's idle window even without playback events", async () => {
+  it("passes tickets via WebSocket subprotocol, uses zero-wake keepalive pings, and spaces clock samples", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("WebSocket", FakeWebSocket);
 
-    const client = new PartyClient("party-id", async () => {
-      return "socket-ticket";
-    });
-
+    const client = new PartyClient("party-id", async () => "socket-ticket");
     client.connect();
     await Promise.resolve();
     await Promise.resolve();
 
-    const socket = FakeWebSocket.instances[0];
-    if (!socket) {
-      throw new Error("PartyClient did not open a WebSocket.");
-    }
+    const socket = FakeWebSocket.instances[0]!;
+    expect(socket.url).not.toContain("ticket=");
+    expect(socket.protocols).toEqual(["togethertune.v2", "ticket.socket-ticket"]);
+
     socket.open();
+    // Initial sample sent immediately without redundant room.snapshot.request.
+    expect(socket.sentMessages).toHaveLength(1);
+    expect(JSON.parse(socket.sentMessages[0]!).type).toBe("clock.ping");
 
+    // Remaining 4 initial samples are spaced 300ms apart (not in one burst).
+    await vi.advanceTimersByTimeAsync(1_200);
     expect(
-      socket.sentMessages.map((message) => JSON.parse(message).type as string),
-    ).toEqual([
-      "room.snapshot.request",
-      "clock.ping",
-      "clock.ping",
-      "clock.ping",
-      "clock.ping",
-      "clock.ping",
-    ]);
-
-    await vi.advanceTimersByTimeAsync(19_999);
-    expect(
-      socket.sentMessages.filter((message) => JSON.parse(message).type === "clock.ping"),
+      socket.sentMessages.filter((m) => m !== "ping" && JSON.parse(m).type === "clock.ping"),
     ).toHaveLength(5);
 
-    await vi.advanceTimersByTimeAsync(1);
-    expect(
-      socket.sentMessages.filter((message) => JSON.parse(message).type === "clock.ping"),
-    ).toHaveLength(10);
+    // Within Chrome's 30s SW idle window, sends lightweight auto-response "ping".
+    await vi.advanceTimersByTimeAsync(23_000);
+    expect(socket.sentMessages).toContain("ping");
+    // Auto-response "pong" is ignored cleanly without protocol errors.
+    const errors: string[] = [];
+    client.onError((msg) => errors.push(msg));
+    socket.receive("pong");
+    expect(errors).toEqual([]);
 
+    // Next clock.ping refresh occurs at 90s rather than every 20s.
+    await vi.advanceTimersByTimeAsync(68_000);
+    expect(
+      socket.sentMessages.filter((m) => m !== "ping" && JSON.parse(m).type === "clock.ping"),
+    ).toHaveLength(6);
+
+    const sentCountAtDisconnect = socket.sentMessages.length;
     client.disconnect();
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(socket.sentMessages).toHaveLength(11);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(socket.sentMessages).toHaveLength(sentCountAtDisconnect);
+  });
+
+  it("deduplicates queued offline status messages so reconnect only sends the latest state", async () => {
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    const client = new PartyClient("party-id", async () => "socket-ticket");
+    client.send({ type: "participant.status", syncStatus: "navigating" });
+    client.send({ type: "participant.status", syncStatus: "out_of_sync" });
+    client.send({ type: "participant.status", syncStatus: "in_sync" });
+
+    client.connect();
+    await Promise.resolve();
+    await Promise.resolve();
+    const socket = FakeWebSocket.instances[0]!;
+    socket.open();
+
+    const statuses = socket.sentMessages
+      .filter((m) => m !== "ping")
+      .map((m) => JSON.parse(m))
+      .filter((m) => m.type === "participant.status");
+    expect(statuses).toEqual([{ type: "participant.status", syncStatus: "in_sync" }]);
+    client.disconnect();
+  });
+
+  it("schedules reconnect alarms so MV3 SW suspension does not stall reconnection", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    const onScheduleReconnectAlarm = vi.fn();
+    const onClearReconnectAlarm = vi.fn();
+    const client = new PartyClient(
+      "party-id",
+      async () => {
+        throw new Error("Offline");
+      },
+      { onScheduleReconnectAlarm, onClearReconnectAlarm },
+    );
+
+    client.connect();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(onScheduleReconnectAlarm).toHaveBeenCalledTimes(1);
+    client.disconnect();
+    expect(onClearReconnectAlarm).toHaveBeenCalled();
   });
 
   it("marks invalid participant credentials as an expired session", async () => {

@@ -2,9 +2,6 @@ import { browser } from "./browser";
 
 const PANEL_PATH = "sidepanel.html";
 
-// Returns true only for the YouTube Music origin. The side panel is enabled
-// for these tabs and disabled everywhere else, which closes it when the user
-// switches away from YouTube Music.
 export function isYouTubeMusicTab(url: string | undefined): boolean {
   if (!url) return false;
   try {
@@ -19,8 +16,6 @@ async function applyPanelOptionsForTab(
   url: string | undefined,
 ): Promise<void> {
   try {
-    // Enabling requires a path; disabling closes/hides the panel for the tab.
-    // Switching back to a tab that was enabled re-shows the panel automatically.
     await browser.sidePanel.setOptions(
       isYouTubeMusicTab(url)
         ? { tabId, path: PANEL_PATH, enabled: true }
@@ -31,6 +26,10 @@ async function applyPanelOptionsForTab(
   }
 }
 
+/**
+ * Attaches tab listeners synchronously at service-worker startup so tab switch
+ * or navigation events waking the worker are never missed.
+ */
 export function installSidePanelGating(): void {
   browser.tabs.onActivated.addListener((activeInfo) => {
     void (async () => {
@@ -51,8 +50,6 @@ export function installSidePanelGating(): void {
   void initializeGating();
 }
 
-// Gate every existing tab so a freshly started or restarted service worker
-// does not leave the global panel enabled on a non-YouTube-Music tab.
 async function initializeGating(): Promise<void> {
   try {
     const tabs = await browser.tabs.query({});

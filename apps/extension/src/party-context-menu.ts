@@ -4,21 +4,31 @@ import type { SessionView } from "./session-types";
 
 const ADD_TO_QUEUE_MENU_ID = "add-to-party-queue";
 
-export async function registerPartyContextMenu(
+/**
+ * Registers the context menu click handler synchronously at service-worker
+ * top-level so Chrome MV3 never drops a click that wakes a sleeping worker.
+ */
+export function bindPartyContextMenuListener(
   onAddRequested: (tabId?: number) => Promise<void>,
-): Promise<void> {
-  await browser.contextMenus.removeAll();
-  browser.contextMenus.create({
-    id: ADD_TO_QUEUE_MENU_ID,
-    title: "Add to party queue",
-    contexts: ["link", "page", "selection"],
-    documentUrlPatterns: ["https://music.youtube.com/*"],
-    enabled: false,
-  });
+): void {
   browser.contextMenus.onClicked.addListener((info, tab) => {
     if (info.menuItemId !== ADD_TO_QUEUE_MENU_ID) return;
     void onAddRequested(tab?.id).catch(() => undefined);
   });
+}
+
+export async function ensurePartyContextMenu(): Promise<void> {
+  try {
+    await browser.contextMenus.create({
+      id: ADD_TO_QUEUE_MENU_ID,
+      title: "Add to party queue",
+      contexts: ["link", "page", "selection"],
+      documentUrlPatterns: ["https://music.youtube.com/*"],
+      enabled: false,
+    });
+  } catch {
+    // Menu item already exists from a prior service-worker lifecycle.
+  }
 }
 
 export async function updatePartyContextMenu(view: SessionView): Promise<void> {
@@ -33,6 +43,14 @@ export async function updatePartyContextMenu(view: SessionView): Promise<void> {
       title,
     });
   } catch {
-    // The menu may not be registered yet during service-worker startup.
+    await ensurePartyContextMenu();
+    try {
+      await browser.contextMenus.update(ADD_TO_QUEUE_MENU_ID, {
+        enabled: access.allowed,
+        title,
+      });
+    } catch {
+      // Ignore transient startup races.
+    }
   }
 }

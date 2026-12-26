@@ -11,6 +11,24 @@ export type SelectedMenuTrack =
       reason: string;
     };
 
+export function validateMenuTrack(
+  selectionStore: TrackSelectionStore,
+  expectedVideoId: string,
+): SelectedMenuTrack {
+  const selectedTrack = selectionStore.peek();
+  if (!selectedTrack || selectedTrack.videoId !== expectedVideoId) {
+    return {
+      valid: false,
+      reason: "This song selection expired. Open its menu again.",
+    };
+  }
+
+  return {
+    valid: true,
+    track: selectedTrack,
+  };
+}
+
 export function consumeMenuTrack(
   selectionStore: TrackSelectionStore,
   expectedVideoId: string,

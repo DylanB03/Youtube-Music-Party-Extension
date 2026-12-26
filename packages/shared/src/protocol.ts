@@ -38,6 +38,23 @@ export const trackFieldLimits = {
   thumbnailUrl: 2_048,
 } as const;
 
+const MAX_TRACK_DURATION_SECONDS = 86_400 * 7;
+const MAX_QUEUE_REORDER_ITEMS = 500;
+const SAFE_VIDEO_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const ALLOWED_THUMBNAIL_HOSTS = [
+  "i.ytimg.com",
+  "i9.ytimg.com",
+  "lh3.googleusercontent.com",
+  "yt3.ggpht.com",
+  "yt3.googleusercontent.com",
+  "music.youtube.com",
+] as const;
+const ALLOWED_THUMBNAIL_SUFFIXES = [
+  ".ytimg.com",
+  ".googleusercontent.com",
+  ".ggpht.com",
+] as const;
+
 export type QueueItem = {
   id: string;
   track: Track;
@@ -65,6 +82,7 @@ export type ParticipantState = {
   displayName: string;
   role: ParticipantRole;
   syncStatus: SyncStatus;
+  connected?: boolean;
   connectedAtMs: number;
   lastSeenAtMs: number;
 };
@@ -72,6 +90,7 @@ export type ParticipantState = {
 export type PartyRoomState = {
   roomId: string;
   revision: number;
+  protocolVersion?: number;
   hostParticipantId: string;
   permissions: RoomPermissions;
   playback: PartyPlaybackState;
@@ -128,6 +147,15 @@ export type LocalPlaybackEvent =
       type: "local.interruption";
       playback: LocalPlaybackState;
     };
+
+export type TabSyncTarget = {
+  active: boolean;
+  role: ParticipantRole;
+  syncStatus: SyncStatus;
+  playback: PartyPlaybackState | null;
+  preparingPlaybackId: string | null;
+  serverClockOffsetMs: number;
+};
 
 export type CreateRoomRequest = {
   displayName: string;
@@ -191,6 +219,18 @@ export type ClientMessage =
       expectedRevision: number;
     }
   | {
+      type: "participant.kick";
+      operationId: string;
+      targetParticipantId: string;
+      expectedRevision: number;
+    }
+  | {
+      type: "host.transfer";
+      operationId: string;
+      targetParticipantId: string;
+      expectedRevision: number;
+    }
+  | {
       type: "permissions.update";
       operationId: string;
       permissions: RoomPermissions;
@@ -223,6 +263,11 @@ export type ClientMessage =
       type: "queue.remove";
       operationId: string;
       queueItemId: string;
+      expectedRevision: number;
+    }
+  | {
+      type: "queue.clear";
+      operationId: string;
       expectedRevision: number;
     }
   | {
@@ -294,8 +339,27 @@ export type ExtensionRequest =
       type: "party.resumePlayback";
     }
   | {
+      type: "party.bindCurrentTab";
+    }
+  | {
+      type: "party.hostPlayPause";
+      paused: boolean;
+    }
+  | {
+      type: "party.hostSeek";
+      positionSeconds: number;
+    }
+  | {
       type: "party.updatePermissions";
       permissions: RoomPermissions;
+    }
+  | {
+      type: "party.kickParticipant";
+      participantId: string;
+    }
+  | {
+      type: "party.transferHost";
+      participantId: string;
     }
   | {
       type: "party.queueAdd";
@@ -304,6 +368,9 @@ export type ExtensionRequest =
   | {
       type: "party.queueRemove";
       queueItemId: string;
+    }
+  | {
+      type: "party.queueClear";
     }
   | {
       type: "party.queueReorder";
@@ -331,6 +398,10 @@ export type ExtensionRequest =
       commandId: string;
     }
   | {
+      type: "content.setSyncTarget";
+      target: TabSyncTarget | null;
+    }
+  | {
       type: "content.getContextSong";
     }
   | {
@@ -354,16 +425,58 @@ export type ExtensionResponse<T = unknown> =
       error: string;
     };
 
+export function isSafeThumbnailUrl(value: unknown): value is string {
+  if (typeof value !== "string" || value.length === 0 || value.length > trackFieldLimits.thumbnailUrl) {
+    return false;
+  }
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      (ALLOWED_THUMBNAIL_HOSTS as readonly string[]).includes(host) ||
+      ALLOWED_THUMBNAIL_SUFFIXES.some((suffix) => host.endsWith(suffix))
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeTrack(track: Track): Track {
+  const sanitized: Track = {
+    videoId: track.videoId.trim(),
+  };
+  const title = track.title?.trim();
+  if (title) sanitized.title = title.slice(0, trackFieldLimits.title);
+  const artist = track.artist?.trim();
+  if (artist) sanitized.artist = artist.slice(0, trackFieldLimits.artist);
+  if (track.thumbnailUrl && isSafeThumbnailUrl(track.thumbnailUrl)) {
+    sanitized.thumbnailUrl = track.thumbnailUrl;
+  }
+  if (
+    track.durationSeconds !== undefined &&
+    isFiniteNumber(track.durationSeconds) &&
+    track.durationSeconds >= 0 &&
+    track.durationSeconds <= MAX_TRACK_DURATION_SECONDS
+  ) {
+    sanitized.durationSeconds = track.durationSeconds;
+  }
+  return sanitized;
+}
+
 export function isTrack(value: unknown): value is Track {
   if (!value || typeof value !== "object") return false;
   const track = value as Track;
   return (
-    isBoundedString(track.videoId, trackFieldLimits.videoId, true) &&
+    typeof track.videoId === "string" &&
+    SAFE_VIDEO_ID_PATTERN.test(track.videoId) &&
     isBoundedOptionalString(track.title, trackFieldLimits.title) &&
     isBoundedOptionalString(track.artist, trackFieldLimits.artist) &&
-    isBoundedOptionalString(track.thumbnailUrl, trackFieldLimits.thumbnailUrl) &&
+    (track.thumbnailUrl === undefined || isSafeThumbnailUrl(track.thumbnailUrl)) &&
     (track.durationSeconds === undefined ||
-      (isFiniteNumber(track.durationSeconds) && track.durationSeconds >= 0))
+      (isFiniteNumber(track.durationSeconds) &&
+        track.durationSeconds >= 0 &&
+        track.durationSeconds <= MAX_TRACK_DURATION_SECONDS))
   );
 }
 
@@ -399,7 +512,10 @@ export function isPartyPlaybackState(value: unknown): value is PartyPlaybackStat
     (playback.track === null || isTrack(playback.track)) &&
     typeof playback.paused === "boolean" &&
     isFiniteNumber(playback.positionSeconds) &&
+    playback.positionSeconds >= 0 &&
+    playback.positionSeconds <= MAX_TRACK_DURATION_SECONDS &&
     isFiniteNumber(playback.effectiveAtMs) &&
+    playback.effectiveAtMs >= 0 &&
     isBoundedOptionalString(playback.playbackId, 256)
   );
 }
@@ -423,6 +539,20 @@ export function isClientMessage(value: unknown): value is ClientMessage {
 
     case "participant.leave":
       return isOperationId(message.operationId) && isRevision(message.expectedRevision);
+
+    case "participant.kick":
+      return (
+        isOperationId(message.operationId) &&
+        isBoundedString(message.targetParticipantId, 256, true) &&
+        isRevision(message.expectedRevision)
+      );
+
+    case "host.transfer":
+      return (
+        isOperationId(message.operationId) &&
+        isBoundedString(message.targetParticipantId, 256, true) &&
+        isRevision(message.expectedRevision)
+      );
 
     case "permissions.update":
       return (
@@ -458,15 +588,19 @@ export function isClientMessage(value: unknown): value is ClientMessage {
     case "queue.remove":
       return (
         isOperationId(message.operationId) &&
-        typeof message.queueItemId === "string" &&
+        isBoundedString(message.queueItemId, 256, true) &&
         isRevision(message.expectedRevision)
       );
+
+    case "queue.clear":
+      return isOperationId(message.operationId) && isRevision(message.expectedRevision);
 
     case "queue.reorder":
       return (
         isOperationId(message.operationId) &&
         Array.isArray(message.queueItemIds) &&
-        message.queueItemIds.every((id) => typeof id === "string") &&
+        message.queueItemIds.length <= MAX_QUEUE_REORDER_ITEMS &&
+        message.queueItemIds.every((id) => isBoundedString(id, 256, true)) &&
         isRevision(message.expectedRevision)
       );
 
@@ -552,6 +686,7 @@ function isPartyRoomState(value: unknown): value is PartyRoomState {
   return (
     isBoundedString(room.roomId, 256, true) &&
     isRevision(room.revision) &&
+    (room.protocolVersion === undefined || isRevision(room.protocolVersion)) &&
     isBoundedString(room.hostParticipantId, 256, true) &&
     isRoomPermissions(room.permissions) &&
     isPartyPlaybackState(room.playback) &&
@@ -605,6 +740,7 @@ function isParticipantState(value: unknown): value is ParticipantState {
     isBoundedString(participant.displayName, 200, true) &&
     (participant.role === "host" || participant.role === "guest") &&
     isSyncStatus(participant.syncStatus) &&
+    (participant.connected === undefined || typeof participant.connected === "boolean") &&
     isFiniteNumber(participant.connectedAtMs) &&
     isFiniteNumber(participant.lastSeenAtMs)
   );

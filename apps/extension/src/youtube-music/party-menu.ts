@@ -5,7 +5,7 @@ import {
   type QueueAccess,
 } from "../queue-access";
 import type { SessionView } from "../session-types";
-import { consumeMenuTrack } from "./party-menu-selection";
+import { validateMenuTrack } from "./party-menu-selection";
 import { PARTY_MENU_STYLES } from "./party-menu-styles";
 import { isSongMenuEvent } from "./selectors";
 import type { TrackSelectionStore } from "./track-selection";
@@ -27,6 +27,7 @@ const ACTION_ATTRIBUTE = "data-ytm-party-menu-action";
 const FALLBACK_ATTRIBUTE = "data-ytm-party-menu-fallback";
 const MENU_SCAN_DELAYS_MS = [0, 50, 150, 350];
 const FALLBACK_DELAY_MS = 500;
+const OBSERVER_WINDOW_MS = 2_000;
 const ACCESS_RETRY_DELAY_MS = 250;
 const ACCESS_RETRY_COUNT = 40;
 
@@ -35,13 +36,18 @@ export function installPartyMenuIntegration(
   root: Document = document,
 ): () => void {
   let fallback: HTMLElement | null = null;
+  let observerStopTimer: ReturnType<typeof setTimeout> | null = null;
   const scanTimers = new Set<ReturnType<typeof setTimeout>>();
+
+  const removeFallback = () => {
+    fallback?.remove();
+    fallback = null;
+  };
 
   const removeStaleActions = () => {
     const staleActions = root.querySelectorAll<HTMLElement>(`[${ACTION_ATTRIBUTE}]`);
     for (const action of staleActions) action.remove();
-    fallback?.remove();
-    fallback = null;
+    removeFallback();
   };
 
   const refreshMenus = (menus: Iterable<HTMLElement>) => {
@@ -53,13 +59,11 @@ export function installPartyMenuIntegration(
     }
 
     if (availableMenus.length > 0) {
-      fallback?.remove();
-      fallback = null;
+      removeFallback();
     }
     for (const menu of availableMenus) {
       ensurePartyAction(menu, track, selectionStore);
     }
-
   };
 
   const scanExistingMenus = () => {
@@ -69,22 +73,41 @@ export function installPartyMenuIntegration(
       ),
     );
   };
+
+  // Only observe DOM mutations briefly after a song menu trigger click instead
+  // of watching every YouTube Music DOM mutation continuously when idle.
   const observer = new MutationObserver((records) => {
     const addedMenus = findAddedMenus(records);
     if (addedMenus.size > 0) refreshMenus(addedMenus);
   });
-  observer.observe(root.documentElement, {
-    childList: true,
-    subtree: true,
-  });
+
+  const startBriefObserver = () => {
+    observer.disconnect();
+    if (observerStopTimer) clearTimeout(observerStopTimer);
+    observer.observe(root.documentElement, {
+      childList: true,
+      subtree: true,
+    });
+    observerStopTimer = setTimeout(() => {
+      observerStopTimer = null;
+      observer.disconnect();
+    }, OBSERVER_WINDOW_MS);
+  };
+
   const handlePointerDown = (event: PointerEvent) => {
     const clickedPartyAction = event.composedPath().some(
       (target) =>
         target instanceof Element &&
         target.matches(`[${ACTION_ATTRIBUTE}], [${FALLBACK_ATTRIBUTE}]`),
     );
-    if (clickedPartyAction || !isSongMenuEvent(event)) return;
+    if (clickedPartyAction) return;
+
+    if (!isSongMenuEvent(event)) {
+      removeFallback();
+      return;
+    }
     removeStaleActions();
+    startBriefObserver();
 
     for (const delayMs of MENU_SCAN_DELAYS_MS) {
       const timer = setTimeout(() => {
@@ -104,18 +127,29 @@ export function installPartyMenuIntegration(
     }, FALLBACK_DELAY_MS);
     scanTimers.add(fallbackTimer);
   };
+
+  const handleKeyDown = (event: KeyboardEvent) => {
+    if (event.key === "Escape" && fallback) {
+      removeFallback();
+    }
+  };
+
   root.addEventListener("pointerdown", handlePointerDown, true);
-  scanExistingMenus();
+  root.addEventListener("keydown", handleKeyDown, true);
 
   return () => {
     observer.disconnect();
+    if (observerStopTimer) clearTimeout(observerStopTimer);
     root.removeEventListener("pointerdown", handlePointerDown, true);
+    root.removeEventListener("keydown", handleKeyDown, true);
     for (const timer of scanTimers) clearTimeout(timer);
     scanTimers.clear();
+    removeStaleActions();
   };
 }
 
 function isMenuAvailable(menu: HTMLElement): boolean {
+  if (!menu.isConnected) return false;
   if (menu.closest('[aria-hidden="true"]')) return false;
   const style = getComputedStyle(menu);
   return style.display !== "none" && style.visibility !== "hidden";
@@ -128,10 +162,10 @@ function createFallbackContainer(clientX: number, clientY: number): HTMLElement 
   const left = Math.max(12, Math.min(clientX + 8, window.innerWidth - 300));
   const top = Math.max(12, Math.min(clientY + 8, window.innerHeight - 96));
   Object.assign(container.style, {
-    background: "#212121",
+    background: "#1c1c20",
     border: "1px solid rgba(255, 255, 255, 0.14)",
     borderRadius: "12px",
-    boxShadow: "0 12px 36px rgba(0, 0, 0, 0.45)",
+    boxShadow: "0 12px 36px rgba(0, 0, 0, 0.55)",
     left: `${left}px`,
     overflow: "hidden",
     position: "fixed",
@@ -216,17 +250,18 @@ function ensurePartyAction(
   shadow.append(style, button);
   menu.prepend(host);
 
-  void configurePartyAction(button, track, selectionStore);
+  void configurePartyAction(menu, button, track, selectionStore);
 }
 
 async function configurePartyAction(
+  menu: HTMLElement,
   button: HTMLButtonElement,
   track: Track,
   selectionStore: TrackSelectionStore,
 ): Promise<void> {
   const detail = button.querySelector("small");
   try {
-    const access = await waitForQueueAccess(button);
+    const access = await waitForQueueAccess(menu, button);
     if (!access.allowed) {
       setUnavailable(button, detail, access.reason ?? "Queue additions are unavailable.");
       return;
@@ -243,6 +278,7 @@ async function configurePartyAction(
 }
 
 async function waitForQueueAccess(
+  menu: HTMLElement,
   button: HTMLButtonElement,
 ): Promise<QueueAccess> {
   for (let attempt = 0; attempt < ACCESS_RETRY_COUNT; attempt += 1) {
@@ -254,7 +290,9 @@ async function waitForQueueAccess(
     const stateIsLoading =
       response.data.roomId !== null &&
       (!response.data.state || !response.data.participantId);
-    if (!stateIsLoading || !button.isConnected) return access;
+    if (!stateIsLoading || !button.isConnected || !isMenuAvailable(menu)) {
+      return access;
+    }
     await delay(ACCESS_RETRY_DELAY_MS);
   }
   return {
@@ -275,7 +313,8 @@ async function addTrack(
   track: Track,
   selectionStore: TrackSelectionStore,
 ): Promise<void> {
-  const selection = consumeMenuTrack(selectionStore, track.videoId);
+  // Validate without consuming up front so a failed request can be retried.
+  const selection = validateMenuTrack(selectionStore, track.videoId);
   if (!selection.valid) {
     setUnavailable(button, detail, selection.reason);
     return;
@@ -295,6 +334,7 @@ async function addTrack(
       return;
     }
 
+    selectionStore.clear();
     button.dataset.state = "added";
     if (detail) detail.textContent = "Added";
   } catch {

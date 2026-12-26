@@ -1,4 +1,8 @@
-import type { LocalPlaybackState, Track } from "@ytm-party/shared";
+import {
+  isSafeThumbnailUrl,
+  type LocalPlaybackState,
+  type Track,
+} from "@ytm-party/shared";
 import { sanitizeTrackTitle } from "./player-metadata";
 
 const SONG_ROW_SELECTOR = [
@@ -51,7 +55,14 @@ const UNAVAILABLE_SELECTOR = [
 ].join(", ");
 
 export function findMediaElement(): HTMLMediaElement | null {
-  return document.querySelector("video");
+  return (
+    document.querySelector<HTMLMediaElement>("#movie_player video") ??
+    document.querySelector<HTMLMediaElement>("video")
+  );
+}
+
+export function isAdShowing(): boolean {
+  return Boolean(document.querySelector(AD_SELECTOR));
 }
 
 export function readCurrentTrack(playerTrack?: Track | null): Track | null {
@@ -69,9 +80,12 @@ export function readCurrentTrack(playerTrack?: Track | null): Track | null {
     playerTrack?.artist?.trim() ||
     document.querySelector<HTMLElement>("ytmusic-player-bar .subtitle")?.innerText.trim() ||
     undefined;
-  const thumbnailUrl =
+  const rawThumbnailUrl =
     playerTrack?.thumbnailUrl ??
     readThumbnailUrl(document.querySelector("ytmusic-player-bar"));
+  const thumbnailUrl = isSafeThumbnailUrl(rawThumbnailUrl)
+    ? rawThumbnailUrl
+    : undefined;
 
   return {
     videoId,
@@ -94,39 +108,56 @@ export function readPlaybackState(playerTrack?: Track | null): LocalPlaybackStat
   };
 }
 
-export function findTrackFromTarget(target: EventTarget | null): Track | null {
-  const element = target instanceof Element ? target : null;
-  const row = element?.closest<HTMLElement>(SONG_ROW_SELECTOR);
-  const link =
-    element?.closest<HTMLAnchorElement>('a[href*="watch?v="]') ??
-    row?.querySelector<HTMLAnchorElement>('a[href*="watch?v="]');
-  const videoId =
-    readVideoIdFromLink(link) ??
-    readVideoIdFromAttributes(row) ??
-    readVideoIdFromRendererData(row) ??
-    readVideoIdFromThumbnail(row);
-  if (!videoId) return null;
+export function findSongRowFromEvent(event: Event): HTMLElement | null {
+  for (const target of event.composedPath()) {
+    const element = target instanceof Element ? target : null;
+    const row = element?.closest<HTMLElement>(SONG_ROW_SELECTOR);
+    if (row) return row;
+  }
+  const element = event.target instanceof Element ? event.target : null;
+  return element?.closest<HTMLElement>(SONG_ROW_SELECTOR) ?? null;
+}
 
-  const trackRow = row ?? link?.closest<HTMLElement>(SONG_ROW_SELECTOR);
+export function readTrackMetadataFromRow(
+  row: HTMLElement | null,
+  videoId: string,
+  link?: HTMLAnchorElement | null,
+): Track {
   const formattedStrings = Array.from(
-    trackRow?.querySelectorAll<HTMLElement>("yt-formatted-string") ?? [],
+    row?.querySelectorAll<HTMLElement>("yt-formatted-string") ?? [],
   )
     .map(readElementText)
     .filter((value): value is string => Boolean(value));
   const title =
-    readElementText(trackRow?.querySelector<HTMLElement>(TITLE_SELECTOR)) ??
+    readElementText(row?.querySelector<HTMLElement>(TITLE_SELECTOR)) ??
     readElementText(link) ??
     formattedStrings[0];
   const artist =
-    readElementText(trackRow?.querySelector<HTMLElement>(ARTIST_SELECTOR)) ??
+    readElementText(row?.querySelector<HTMLElement>(ARTIST_SELECTOR)) ??
     formattedStrings.find((value) => value !== title);
-  const thumbnailUrl = readThumbnailUrl(trackRow);
+  const thumbnailUrl = readThumbnailUrl(row);
   return {
     videoId,
     title,
     artist,
     ...(thumbnailUrl ? { thumbnailUrl } : {}),
   };
+}
+
+export function findTrackFromTarget(target: EventTarget | null): Track | null {
+  const element = target instanceof Element ? target : null;
+  const row = element?.closest<HTMLElement>(SONG_ROW_SELECTOR) ?? null;
+  const link =
+    element?.closest<HTMLAnchorElement>('a[href*="watch?v="]') ??
+    row?.querySelector<HTMLAnchorElement>('a[href*="watch?v="]');
+  const videoId =
+    readVideoIdFromLink(link) ??
+    readVideoIdFromAttributes(row) ??
+    readVideoIdFromThumbnail(row);
+  if (!videoId) return null;
+
+  const trackRow = row ?? link?.closest<HTMLElement>(SONG_ROW_SELECTOR) ?? null;
+  return readTrackMetadataFromRow(trackRow, videoId, link);
 }
 
 export function findTrackFromEvent(event: Event): Track | null {
@@ -166,15 +197,6 @@ export function isSongMenuEvent(event: Event): boolean {
   return isSongMenuTrigger(event.target);
 }
 
-export function findTrackLink(videoId: string): HTMLAnchorElement | null {
-  const links = document.querySelectorAll<HTMLAnchorElement>('a[href*="watch?v="]');
-  for (const link of links) {
-    const candidateId = readVideoIdFromLink(link);
-    if (candidateId === videoId) return link;
-  }
-  return null;
-}
-
 export function inspectSelectorCoverage(): Record<string, number> {
   return {
     songRows: document.querySelectorAll(SONG_ROW_SELECTOR).length,
@@ -209,32 +231,6 @@ function readVideoIdFromAttributes(
       candidate.getAttribute("data-video-id") ??
       candidate.getAttribute("video-id");
     if (videoId?.trim()) return videoId.trim();
-  }
-  return null;
-}
-
-function readVideoIdFromRendererData(
-  root: Element | null | undefined,
-): string | null {
-  if (!root) return null;
-  const dataHosts = [
-    root,
-    ...root.querySelectorAll<HTMLElement>(
-      "ytmusic-play-button-renderer, ytmusic-menu-renderer, ytmusic-item-thumbnail-overlay-renderer",
-    ),
-  ];
-  const cardRenderer = root.closest<HTMLElement>("ytmusic-card-shelf-renderer");
-  if (cardRenderer) dataHosts.push(cardRenderer);
-
-  for (const host of dataHosts) {
-    try {
-      const data = (host as HTMLElement & { data?: unknown }).data;
-      const videoId = findVideoIdInRendererData(data);
-      if (videoId) return videoId;
-    } catch {
-      // Renderer data is an optional fallback and may be hidden behind a
-      // page-world getter. Continue to the artwork-based fallback.
-    }
   }
   return null;
 }
@@ -328,10 +324,7 @@ function readThumbnailUrl(root: ParentNode | null | undefined): string | undefin
       if (!candidate) continue;
       try {
         const url = new URL(candidate, location.href);
-        if (
-          (url.protocol === "https:" || url.protocol === "http:") &&
-          url.href.length <= 2_048
-        ) {
+        if (isSafeThumbnailUrl(url.href)) {
           return url.href;
         }
       } catch {

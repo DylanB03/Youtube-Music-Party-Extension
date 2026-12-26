@@ -190,14 +190,25 @@ async function composeStoreScreenshot({
     .toFile(path.join(outputDirectory, filename));
 }
 
-function coverDataUrl(variant) {
-  const motifs = {
-    midnight: `<rect width="120" height="120" fill="#24172f"/><circle cx="83" cy="35" r="26" fill="#ff5f3a"/><path d="M0 92 45 46l21 22 17-14 37 38v28H0Z" fill="#ffb000"/><circle cx="83" cy="35" r="12" fill="#fff3e6"/>`,
-    golden: `<rect width="120" height="120" fill="#ffb000"/><circle cx="60" cy="60" r="38" fill="#fff3e6"/><circle cx="60" cy="60" r="24" fill="#ff5f3a"/><circle cx="60" cy="60" r="9" fill="#24120f"/>`,
-    afterglow: `<rect width="120" height="120" fill="#ff5f3a"/><path d="M0 22h120v16H0zm0 30h120v16H0zm0 30h120v16H0z" fill="#24120f"/><circle cx="82" cy="60" r="30" fill="#ffb000"/>`,
-    orbit: `<rect width="120" height="120" fill="#24120f"/><ellipse cx="60" cy="60" rx="46" ry="25" fill="none" stroke="#ffb000" stroke-width="10"/><circle cx="29" cy="48" r="12" fill="#ff5f3a"/><circle cx="79" cy="73" r="9" fill="#fff3e6"/>`,
-  };
-  return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120">${motifs[variant]}</svg>`)}`;
+function youtubeThumbnailUrl(videoId) {
+  return `https://i.ytimg.com/vi/${encodeURIComponent(videoId)}/mqdefault.jpg`;
+}
+
+async function leavePartyIfOpen(page) {
+  if (!page || page.isClosed()) return;
+  let timer;
+  try {
+    await Promise.race([
+      page
+        .evaluate(() => chrome.runtime.sendMessage({ type: "party.leave" }))
+        .catch(() => undefined),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, 5_000);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function composeSmallPromo() {
@@ -221,9 +232,13 @@ async function composeSmallPromo() {
     .toFile(path.join(outputDirectory, "small-promo-440x280.png"));
 }
 
+let hostPage = null;
+let guestPage = null;
+
 try {
-  const { page: hostPage, musicPage: hostMusicPage } =
-    await launchExtensionProfile("host");
+  const host = await launchExtensionProfile("host");
+  hostPage = host.page;
+  const hostMusicPage = host.musicPage;
   const setupPanel = await capturePanel(hostPage, "setup-panel.png");
 
   await hostPage.getByLabel("Display name").fill("Alex");
@@ -243,25 +258,25 @@ try {
       videoId: "dQw4w9WgXcQ",
       title: "Midnight Drive",
       artist: "Neon Valley",
-      thumbnailUrl: coverDataUrl("midnight"),
+      thumbnailUrl: youtubeThumbnailUrl("dQw4w9WgXcQ"),
     },
     {
       videoId: "9bZkp7q19f0",
       title: "Golden Hour",
       artist: "Sunroom",
-      thumbnailUrl: coverDataUrl("golden"),
+      thumbnailUrl: youtubeThumbnailUrl("9bZkp7q19f0"),
     },
     {
       videoId: "kJQP7kiw5Fk",
       title: "Afterglow",
       artist: "Night Arcade",
-      thumbnailUrl: coverDataUrl("afterglow"),
+      thumbnailUrl: youtubeThumbnailUrl("kJQP7kiw5Fk"),
     },
     {
       videoId: "JGwWNGJdvx8",
       title: "Slow Orbit",
       artist: "Satellite Club",
-      thumbnailUrl: coverDataUrl("orbit"),
+      thumbnailUrl: youtubeThumbnailUrl("JGwWNGJdvx8"),
     },
   ]) {
     const response = await hostPage.evaluate(
@@ -274,8 +289,9 @@ try {
   const queuePanel = await capturePanel(hostPage, "queue-panel.png");
   const syncPanel = await capturePanel(hostPage, "sync-panel.png");
 
-  const { page: guestPage, musicPage: guestMusicPage } =
-    await launchExtensionProfile("guest");
+  const guest = await launchExtensionProfile("guest");
+  guestPage = guest.page;
+  const guestMusicPage = guest.musicPage;
   await guestPage.getByLabel("Display name").fill("Sam");
   await guestPage.getByLabel("Party invite code").fill(inviteCode);
   await guestMusicPage.bringToFront();
@@ -296,7 +312,7 @@ try {
   const invitePanel = await capturePanel(guestPage, "invite-panel.png");
 
   await hostPage.locator(".permissions-card summary").click();
-  await hostPage.getByText("Allow guests to remove songs").waitFor();
+  await hostPage.getByText("Allow guests to remove any song").waitFor();
   const permissionsPanel = await capturePanel(hostPage, "permissions-panel.png");
 
   await composeStoreScreenshot({
@@ -388,5 +404,7 @@ try {
 
   console.log(`Saved five 1280x800 screenshots and one 440x280 promo tile to ${outputDirectory}.`);
 } finally {
+  await leavePartyIfOpen(guestPage);
+  await leavePartyIfOpen(hostPage);
   await Promise.all(contexts.map((context) => context.close().catch(() => undefined)));
 }

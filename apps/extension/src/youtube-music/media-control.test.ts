@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PartyPlaybackState } from "@ytm-party/shared";
 import {
+  AutoplayBlockedError,
   ensureMediaPlaying,
   shouldPauseForPlaybackApplication,
 } from "./media-control";
@@ -124,5 +125,18 @@ describe("YouTube Music media control", () => {
     controller.abort();
     expect(media.play).not.toHaveBeenCalled();
     expect(media.pause).not.toHaveBeenCalled();
+  });
+
+  it("surfaces AutoplayBlockedError when Chrome rejects play() with NotAllowedError", async () => {
+    const media = Object.assign(new EventTarget(), {
+      paused: true,
+      readyState: 3,
+      seeking: false,
+      play: vi.fn(() => Promise.reject(new DOMException("Blocked", "NotAllowedError"))),
+      pause: vi.fn(),
+    });
+    await expect(
+      ensureMediaPlaying(media as unknown as HTMLMediaElement),
+    ).rejects.toBeInstanceOf(AutoplayBlockedError);
   });
 });

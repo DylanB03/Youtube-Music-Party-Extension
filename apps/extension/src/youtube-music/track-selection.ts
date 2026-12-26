@@ -1,8 +1,11 @@
 import type { Track } from "@ytm-party/shared";
+import { readMainWorldElementVideoId } from "./page-bridge";
 import {
+  findSongRowFromEvent,
   findTrackFromEvent,
   findTrackFromTarget,
   isSongMenuEvent,
+  readTrackMetadataFromRow,
 } from "./selectors";
 
 const DEFAULT_SELECTION_TTL_MS = 2 * 60_000;
@@ -53,10 +56,8 @@ export class TrackSelectionStore {
     return track;
   }
 
-  millisecondsUntilExpiry(): number | null {
-    if (!this.selection) return null;
-    const remaining = this.ttlMs - (this.now() - this.selection.capturedAtMs);
-    return Math.max(0, remaining);
+  clear(): void {
+    this.selection = null;
   }
 }
 
@@ -64,14 +65,33 @@ export function installTrackSelectionCapture(
   store: TrackSelectionStore,
   root: Document = document,
 ): () => void {
-  const handleContextMenu = (event: MouseEvent) => {
+  const captureFromEvent = (event: Event) => {
     const track = findTrackFromEvent(event);
-    if (track) store.remember(track);
+    if (track) {
+      store.remember(track);
+      return;
+    }
+    // Always clear stale selections so opening profile/settings/album menus
+    // never injects "Add to party queue" for a previously clicked song.
+    store.clear();
+
+    // Fallback to MAIN-world Polymer renderer data when the clicked element is
+    // inside a recognized song row without a visible watch link/attribute.
+    const row = findSongRowFromEvent(event);
+    if (row) {
+      void readMainWorldElementVideoId(row).then((videoId) => {
+        if (!videoId || store.peek()) return;
+        store.remember(readTrackMetadataFromRow(row, videoId));
+      });
+    }
+  };
+
+  const handleContextMenu = (event: MouseEvent) => {
+    captureFromEvent(event);
   };
   const handlePointerDown = (event: PointerEvent) => {
     if (!isSongMenuEvent(event)) return;
-    const track = findTrackFromEvent(event);
-    if (track) store.remember(track);
+    captureFromEvent(event);
   };
 
   root.addEventListener("contextmenu", handleContextMenu, true);
