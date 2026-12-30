@@ -1,5 +1,9 @@
 import { chromium, expect, test } from "@playwright/test";
 import path from "node:path";
+import {
+  createTestParty,
+  PartyTestClient,
+} from "./support/party-test-client";
 
 test("loads the extension content script on YouTube Music", async () => {
   const extensionPath = path.resolve("apps/extension/.output/chrome-mv3");
@@ -345,6 +349,238 @@ test("loads the extension content script on YouTube Music", async () => {
       extensionPage.getByRole("button", { name: "Create party" }),
     ).toBeVisible();
   } finally {
+    await context.close();
+  }
+});
+
+test("injects Add to party queue for guests via MAIN-world Polymer rows, right-click reused popups, and permission updates", async () => {
+  const hostRoom = await createTestParty("Menu Host", {
+    track: { videoId: "seedSong001", title: "Seed Song", artist: "Seed Artist" },
+    paused: true,
+    positionSeconds: 0,
+    effectiveAtMs: Date.now(),
+  });
+  const hostClient = await PartyTestClient.connect({
+    roomId: hostRoom.roomId,
+    participantId: hostRoom.participantId,
+    participantToken: hostRoom.participantToken,
+    displayName: "Menu Host",
+  });
+  const initialHostSnapshot = await hostClient.waitFor(
+    (message): message is Extract<typeof message, { type: "room.snapshot" }> =>
+      message.type === "room.snapshot",
+  );
+
+  const extensionPath = path.resolve("apps/extension/.output/chrome-mv3");
+  const context = await chromium.launchPersistentContext("", {
+    channel: "chromium",
+    headless: true,
+    args: [
+      `--disable-extensions-except=${extensionPath}`,
+      `--load-extension=${extensionPath}`,
+    ],
+  });
+
+  try {
+    let serviceWorker = context.serviceWorkers()[0];
+    if (!serviceWorker) serviceWorker = await context.waitForEvent("serviceworker");
+    const extensionId = new URL(serviceWorker.url()).host;
+
+    const musicPage = await context.newPage();
+    await musicPage.goto("https://music.youtube.com/", {
+      waitUntil: "domcontentloaded",
+    });
+
+    const extensionPage = await context.newPage();
+    await extensionPage.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+
+    // Wait for content script readiness before joining as guest.
+    await expect
+      .poll(async () =>
+        extensionPage.evaluate(async () => {
+          const [tab] = await chrome.tabs.query({
+            url: "https://music.youtube.com/*",
+          });
+          if (!tab?.id) return false;
+          try {
+            const res = await chrome.tabs.sendMessage(tab.id, {
+              type: "content.getDiagnostics",
+            });
+            return Boolean(res?.ok);
+          } catch {
+            return false;
+          }
+        }),
+      )
+      .toBe(true);
+
+    // Join the host's room as a guest.
+    await extensionPage.getByLabel("Party invite code").fill(hostRoom.inviteCode);
+    await extensionPage.getByRole("button", { name: "Join", exact: true }).click();
+    await expect(
+      extensionPage.getByText("Seed Song", { exact: true }),
+    ).toBeVisible();
+
+    // 1. Up Next / Album-style row with NO watch?v= link, lh3.googleusercontent.com
+    //    thumbnail, MAIN-world Polymer .data, and localized ⋮ menu button inside
+    //    ytmusic-menu-renderer.
+    await musicPage.evaluate(() => {
+      const row = document.createElement("ytmusic-player-queue-item");
+      row.setAttribute("data-guest-polymer-row", "");
+      (row as HTMLElement & { data?: unknown }).data = {
+        playlistPanelVideoRenderer: {
+          videoId: "guestPoly01",
+        },
+      };
+      const img = document.createElement("img");
+      img.src = "https://lh3.googleusercontent.com/example-album-art=w120-h120";
+      const title = document.createElement("yt-formatted-string");
+      title.className = "song-title";
+      title.textContent = "Polymer Queue Track";
+      const artist = document.createElement("yt-formatted-string");
+      artist.className = "byline";
+      artist.textContent = "Polymer Artist";
+      const menuRenderer = document.createElement("ytmusic-menu-renderer");
+      const trigger = document.createElement("button");
+      trigger.type = "button";
+      trigger.setAttribute("aria-label", "Menú de acciones");
+      menuRenderer.append(trigger);
+      row.append(img, title, artist, menuRenderer);
+      document.body.append(row);
+
+      // Mount popup immediately so async MAIN-world resolution must inject
+      // into an already-visible popup via selection subscription.
+      const popup = document.createElement("ytmusic-menu-popup-renderer");
+      const list = document.createElement("yt-list-view-model");
+      popup.append(list);
+      document.body.append(popup);
+
+      trigger.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          composed: true,
+          button: 0,
+        }),
+      );
+    });
+
+    const polymerAction = musicPage
+      .locator('[data-ytm-party-menu-action][data-ytm-party-track-id="guestPoly01"]')
+      .locator("button");
+    await expect(polymerAction).toBeEnabled();
+    await expect(polymerAction).toContainText("Polymer Artist");
+    await polymerAction.click();
+    await expect(polymerAction).toContainText("Added");
+
+    // Verify the host received the guest's queued song.
+    const hostAfterAdd = await hostClient.waitFor(
+      (message): message is Extract<typeof message, { type: "room.snapshot" }> =>
+        message.type === "room.snapshot" &&
+        message.state.queue.some((item) => item.track.videoId === "guestPoly01"),
+    );
+
+    // 2. Right-click (contextmenu) on a song row when YouTube Music REUSES an
+    //    existing hidden tp-yt-iron-dropdown popup by toggling aria-hidden/style.
+    await musicPage.evaluate(() => {
+      document.querySelector("ytmusic-menu-popup-renderer")?.remove();
+      document.querySelector("[data-guest-polymer-row]")?.remove();
+
+      const dropdown = document.createElement("tp-yt-iron-dropdown");
+      dropdown.setAttribute("data-reused-dropdown", "");
+      dropdown.setAttribute("aria-hidden", "true");
+      dropdown.style.display = "none";
+      const popup = document.createElement("ytmusic-menu-popup-renderer");
+      const listbox = document.createElement("tp-yt-paper-listbox");
+      listbox.id = "items";
+      popup.append(listbox);
+      dropdown.append(popup);
+      document.body.append(dropdown);
+
+      const row = document.createElement("ytmusic-responsive-list-item-renderer");
+      row.setAttribute("data-guest-rightclick-row", "");
+      const link = document.createElement("a");
+      link.href = "/watch?v=guestCtx02";
+      link.className = "title";
+      link.textContent = "Right Click Track";
+      row.append(link);
+      document.body.append(row);
+
+      link.dispatchEvent(
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          composed: true,
+          button: 2,
+        }),
+      );
+      window.setTimeout(() => {
+        dropdown.removeAttribute("aria-hidden");
+        dropdown.style.display = "block";
+      }, 80);
+    });
+
+    const contextAction = musicPage
+      .locator('[data-ytm-party-menu-action][data-ytm-party-track-id="guestCtx02"]')
+      .locator("button");
+    await expect(contextAction).toBeEnabled();
+
+    // 3. Host disables guest queue additions -> action MUST still appear for
+    //    the guest, disabled with an explicit explanation.
+    hostClient.send({
+      type: "permissions.update",
+      operationId: "disable-guest-add",
+      expectedRevision: hostAfterAdd.state.revision,
+      permissions: {
+        ...initialHostSnapshot.state.permissions,
+        guestsCanAddToQueue: false,
+      },
+    });
+    await hostClient.waitFor(
+      (message): message is Extract<typeof message, { type: "room.snapshot" }> =>
+        message.type === "room.snapshot" &&
+        message.state.permissions.guestsCanAddToQueue === false,
+    );
+
+    // Wait for guest extension state to observe the updated permission, then reopen menu.
+    await expect
+      .poll(async () =>
+        extensionPage.evaluate(async () => {
+          const res = await chrome.runtime.sendMessage({ type: "party.getState" });
+          return res?.data?.state?.permissions?.guestsCanAddToQueue;
+        }),
+      )
+      .toBe(false);
+
+    await musicPage.evaluate(() => {
+      const link = document.querySelector<HTMLAnchorElement>(
+        "[data-guest-rightclick-row] a",
+      )!;
+      link.dispatchEvent(
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          composed: true,
+          button: 2,
+        }),
+      );
+    });
+
+    const disabledGuestAction = musicPage
+      .locator('[data-ytm-party-menu-action][data-ytm-party-track-id="guestCtx02"]')
+      .locator("button");
+    await expect(disabledGuestAction).toBeDisabled();
+    await expect(disabledGuestAction).toContainText(
+      "The host has disabled guest queue additions.",
+    );
+
+    // Cleanly leave the party from guest UI.
+    await extensionPage
+      .getByRole("button", { name: "Open room menu" })
+      .click();
+    await extensionPage.getByRole("menuitem", { name: "Leave party" }).click();
+    await expect(
+      extensionPage.getByRole("button", { name: "Create party" }),
+    ).toBeVisible();
+  } finally {
+    hostClient.close();
     await context.close();
   }
 });

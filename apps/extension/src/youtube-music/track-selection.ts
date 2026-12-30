@@ -15,18 +15,28 @@ type StoredSelection = {
   capturedAtMs: number;
 };
 
+type SelectionListener = (track: Track | null) => void;
+
 export class TrackSelectionStore {
   private selection: StoredSelection | null = null;
+  private readonly listeners = new Set<SelectionListener>();
 
   constructor(
     private readonly now: () => number = Date.now,
     private readonly ttlMs = DEFAULT_SELECTION_TTL_MS,
   ) {}
 
+  subscribe(listener: SelectionListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
   capture(target: EventTarget | null): Track | null {
     const track = findTrackFromTarget(target);
     if (!track) {
-      this.selection = null;
+      this.clear();
       return null;
     }
 
@@ -39,6 +49,9 @@ export class TrackSelectionStore {
       track,
       capturedAtMs: this.now(),
     };
+    for (const listener of this.listeners) {
+      listener(track);
+    }
   }
 
   peek(): Track | null {
@@ -64,8 +77,12 @@ export class TrackSelectionStore {
 export function installTrackSelectionCapture(
   store: TrackSelectionStore,
   root: Document = document,
+  readMainWorldVideoId: (element: Element) => Promise<string | null> = readMainWorldElementVideoId,
 ): () => void {
+  let captureGeneration = 0;
+
   const captureFromEvent = (event: Event) => {
+    const generation = ++captureGeneration;
     const track = findTrackFromEvent(event);
     if (track) {
       store.remember(track);
@@ -79,8 +96,8 @@ export function installTrackSelectionCapture(
     // inside a recognized song row without a visible watch link/attribute.
     const row = findSongRowFromEvent(event);
     if (row) {
-      void readMainWorldElementVideoId(row).then((videoId) => {
-        if (!videoId || store.peek()) return;
+      void readMainWorldVideoId(row).then((videoId) => {
+        if (!videoId || generation !== captureGeneration || store.peek()) return;
         store.remember(readTrackMetadataFromRow(row, videoId));
       });
     }
@@ -98,6 +115,7 @@ export function installTrackSelectionCapture(
   root.addEventListener("pointerdown", handlePointerDown, true);
 
   return () => {
+    captureGeneration += 1;
     root.removeEventListener("contextmenu", handleContextMenu, true);
     root.removeEventListener("pointerdown", handlePointerDown, true);
   };

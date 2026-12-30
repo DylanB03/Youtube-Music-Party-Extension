@@ -249,25 +249,54 @@ export function installPageBridgeListener(): void {
   };
 
   const readElementVideoId = (markerId: string): string | null => {
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(markerId)
+        : markerId.replace(/["\\]/g, "\\$&");
     const target = document.querySelector<HTMLElement>(
-      `[data-ytm-party-probe="${CSS.escape(markerId)}"]`,
+      `[data-ytm-party-probe="${escaped}"]`,
     );
     if (!target) return null;
-    const dataHosts = [
-      target,
-      ...target.querySelectorAll<HTMLElement>(
-        "ytmusic-play-button-renderer, ytmusic-menu-renderer, ytmusic-item-thumbnail-overlay-renderer",
-      ),
-    ];
-    const cardRenderer = target.closest<HTMLElement>("ytmusic-card-shelf-renderer");
+    if (
+      target.matches?.("ytmusic-player-bar") ||
+      target.closest?.("ytmusic-player-bar")
+    ) {
+      const playingId = getVideoId();
+      if (playingId) return playingId;
+    }
+    const childRenderers =
+      typeof target.querySelectorAll === "function"
+        ? Array.from(
+            target.querySelectorAll<HTMLElement>(
+              "ytmusic-play-button-renderer, ytmusic-menu-renderer, ytmusic-item-thumbnail-overlay-renderer, yt-lockup-view-model",
+            ),
+          )
+        : [];
+    const dataHosts: HTMLElement[] = [target, ...childRenderers];
+    const cardRenderer = target.closest?.<HTMLElement>(
+      "ytmusic-card-shelf-renderer",
+    );
     if (cardRenderer) dataHosts.push(cardRenderer);
     for (const host of dataHosts) {
-      try {
-        const data = (host as HTMLElement & { data?: unknown }).data;
-        const videoId = findVideoIdInRendererData(data);
-        if (videoId) return videoId;
-      } catch {
-        // Continue to next host.
+      const record = host as HTMLElement & {
+        data?: unknown;
+        __data?: unknown;
+        __dataHost?: { data?: unknown };
+        polymerController?: { data?: unknown };
+      };
+      const candidates = [
+        record.data,
+        record.__data,
+        record.polymerController?.data,
+        record.__dataHost?.data,
+      ];
+      for (const candidate of candidates) {
+        try {
+          const videoId = findVideoIdInRendererData(candidate);
+          if (videoId) return videoId;
+        } catch {
+          // Continue to next candidate.
+        }
       }
     }
     return null;

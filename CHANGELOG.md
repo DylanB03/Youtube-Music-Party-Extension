@@ -2,6 +2,49 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.0] - 2026-12-30
+
+### Added
+
+- Continuous in-tab proportional-rate PLL playback synchronization (`0.95x–1.05x`
+  smooth drift convergence with a ±60 ms deadband) and a monotonic RTT-filtered
+  clock offset estimator.
+- Host playback controls in the side panel (Play/Pause, seek scrub bar, clear
+  queue, shareable invite link copy, bind-to-current-tab action, host transfer,
+  and participant removal), plus guest self-removal of their own queued tracks
+  and online/offline participant status.
+- `Sec-WebSocket-Protocol` (`togethertune.v2` + ticket subprotocol) transport
+  authentication with legacy `?ticket=` backward compatibility, and MV3 `alarms`
+  reconnect wake-ups with synchronously registered top-level event listeners.
+- Dark-first YouTube Music side panel and `/join/:code` invite landing page.
+
+### Changed
+
+- Eliminated Cloudflare KV write/delete free-tier bottlenecks by addressing
+  rooms directly by invite code on SQLite Durable Objects (with read-only legacy
+  KV fallback), enabled zero-cost hibernation WebSocket `"ping"`/`"pong"`
+  auto-responses, and dirty-checked Durable Object alarm scheduling.
+- Hardened protocol and backend validation: strict `videoId` and HTTPS
+  YouTube/Google thumbnail URL allowlists, 64 KiB JSON body limits, origin CSRF
+  checks, constant-time token comparison, and per-participant idempotent
+  operation caching.
+
+### Fixed
+
+- Fixed missing **"Add to party queue"** song menu actions on YouTube Music
+  rows without `<a href*="watch?v=">` links (such as Up Next queue rows, Album
+  rows, and the bottom player bar) by reading Polymer renderer data and active
+  player IDs through the MAIN-world page bridge, with immediate subscription
+  updates and stale-probe cancellation.
+- Fixed right-clicking (`contextmenu`) song rows and YouTube Music reused popup
+  dropdowns (`aria-hidden` / `style` toggles) not injecting **"Add to party
+  queue"**, and expanded trigger detection for localized `ytmusic-menu-renderer`
+  buttons while ignoring like/toggle buttons.
+- Fixed host resume guard drops, unjoined-host playback hijacks, host self-echo
+  loops, preparation-barrier edge cases across rapid double-skips and mid-prep
+  disconnects, zombie hostless rooms on last-socket leave, and Chrome context
+  menu state sync on service worker startup.
+
 ## [0.1.12] - 2026-09-17
 
 ### Fixed

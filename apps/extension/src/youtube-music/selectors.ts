@@ -8,7 +8,9 @@ import { sanitizeTrackTitle } from "./player-metadata";
 const SONG_ROW_SELECTOR = [
   "ytmusic-responsive-list-item-renderer",
   "ytmusic-two-row-item-renderer",
+  "ytmusic-multi-row-list-item-renderer",
   "ytmusic-player-queue-item",
+  "yt-lockup-view-model",
   ".card-content-container",
   "ytmusic-player-bar",
   "ytmusic-playlist-shelf-renderer",
@@ -153,7 +155,8 @@ export function findTrackFromTarget(target: EventTarget | null): Track | null {
   const videoId =
     readVideoIdFromLink(link) ??
     readVideoIdFromAttributes(row) ??
-    readVideoIdFromThumbnail(row);
+    readVideoIdFromThumbnail(row) ??
+    (row?.matches("ytmusic-player-bar") ? readVideoIdFromLocation() : null);
   if (!videoId) return null;
 
   const trackRow = row ?? link?.closest<HTMLElement>(SONG_ROW_SELECTOR) ?? null;
@@ -176,17 +179,18 @@ export function isSongMenuTrigger(target: EventTarget | null): boolean {
   const label = `${trigger.getAttribute("aria-label") ?? ""} ${
     trigger.getAttribute("title") ?? ""
   }`.toLowerCase();
+  const insideMenuRenderer =
+    Boolean(trigger.closest("ytmusic-menu-renderer")) &&
+    !trigger.closest(
+      "ytmusic-like-button-renderer, ytmusic-toggle-button-renderer",
+    );
   return (
     label.includes("more") ||
     label.includes("action menu") ||
     trigger.matches(
       '[aria-haspopup="true"], [aria-haspopup="menu"], [data-id="menu"], .dropdown-trigger',
     ) ||
-    Boolean(
-      trigger.closest(
-        'ytmusic-menu-renderer[aria-haspopup="menu"], ytmusic-menu-renderer[dropdown-only]',
-      ),
-    )
+    insideMenuRenderer
   );
 }
 
@@ -213,6 +217,14 @@ function readVideoIdFromLink(
   if (!link) return null;
   try {
     return new URL(link.href, location.href).searchParams.get("v");
+  } catch {
+    return null;
+  }
+}
+
+function readVideoIdFromLocation(): string | null {
+  try {
+    return new URL(location.href).searchParams.get("v");
   } catch {
     return null;
   }

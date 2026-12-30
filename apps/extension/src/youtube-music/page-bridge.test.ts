@@ -63,4 +63,80 @@ describe("YouTube Music page player bridge", () => {
     expect(pauseVideo).toHaveBeenCalledTimes(1);
     expect(api.media.pause).toHaveBeenCalledTimes(1);
   });
+
+  it("reads the playing video ID when probing ytmusic-player-bar", async () => {
+    const probed = new Map<string, object>();
+    const playerBar = {
+      setAttribute(_name: string, value: string) {
+        probed.set(value, playerBar);
+      },
+      removeAttribute(name: string) {
+        if (name === "data-ytm-party-probe") probed.clear();
+      },
+      matches(selector: string) {
+        return selector === "ytmusic-player-bar";
+      },
+      closest() {
+        return null;
+      },
+      querySelectorAll() {
+        return [];
+      },
+    };
+    vi.stubGlobal("document", {
+      querySelector(selector: string) {
+        if (selector === "#movie_player") {
+          return { getVideoData: () => ({ video_id: "bar-playing-song" }) };
+        }
+        const match = selector.match(/^\[data-ytm-party-probe="(.+)"\]$/);
+        if (match?.[1]) return probed.get(match[1]) ?? null;
+        return null;
+      },
+    });
+    const api = await import("./page-bridge");
+    api.installPageBridgeListener();
+
+    expect(
+      await api.readMainWorldElementVideoId(playerBar as unknown as Element),
+    ).toBe("bar-playing-song");
+  });
+
+  it("reads Polymer __data from a probed song row without watch links", async () => {
+    const probed = new Map<string, object>();
+    const queueRow = {
+      __data: {
+        playlistPanelVideoRenderer: {
+          videoId: "polymer-queue-song",
+        },
+      },
+      setAttribute(_name: string, value: string) {
+        probed.set(value, queueRow);
+      },
+      removeAttribute(name: string) {
+        if (name === "data-ytm-party-probe") probed.clear();
+      },
+      matches() {
+        return false;
+      },
+      closest() {
+        return null;
+      },
+      querySelectorAll() {
+        return [];
+      },
+    };
+    vi.stubGlobal("document", {
+      querySelector(selector: string) {
+        const match = selector.match(/^\[data-ytm-party-probe="(.+)"\]$/);
+        if (match?.[1]) return probed.get(match[1]) ?? null;
+        return null;
+      },
+    });
+    const api = await import("./page-bridge");
+    api.installPageBridgeListener();
+
+    expect(
+      await api.readMainWorldElementVideoId(queueRow as unknown as Element),
+    ).toBe("polymer-queue-song");
+  });
 });

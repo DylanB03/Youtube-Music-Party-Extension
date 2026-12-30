@@ -74,7 +74,9 @@ export default defineBackground(() => {
   });
 
   browser.runtime.onInstalled.addListener(() => {
-    void ensurePartyContextMenu();
+    void ensurePartyContextMenu().then(() =>
+      updatePartyContextMenu(controller.getView()),
+    );
   });
 
   browser.alarms?.onAlarm.addListener((alarm) => {
@@ -109,7 +111,9 @@ export default defineBackground(() => {
     }
   });
 
-  void ensurePartyContextMenu();
+  void ensurePartyContextMenu().then(() =>
+    updatePartyContextMenu(controller.getView()),
+  );
   void browser.sidePanel
     .setPanelBehavior({ openPanelOnActionClick: true })
     .catch(() => undefined);

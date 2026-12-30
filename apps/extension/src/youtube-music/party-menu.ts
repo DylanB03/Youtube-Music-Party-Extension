@@ -7,7 +7,11 @@ import {
 import type { SessionView } from "../session-types";
 import { validateMenuTrack } from "./party-menu-selection";
 import { PARTY_MENU_STYLES } from "./party-menu-styles";
-import { isSongMenuEvent } from "./selectors";
+import {
+  findSongRowFromEvent,
+  findTrackFromEvent,
+  isSongMenuEvent,
+} from "./selectors";
 import type { TrackSelectionStore } from "./track-selection";
 
 const MENU_ITEMS_SELECTOR = [
@@ -37,6 +41,7 @@ export function installPartyMenuIntegration(
 ): () => void {
   let fallback: HTMLElement | null = null;
   let observerStopTimer: ReturnType<typeof setTimeout> | null = null;
+  let menuSessionActive = false;
   const scanTimers = new Set<ReturnType<typeof setTimeout>>();
 
   const removeFallback = () => {
@@ -74,38 +79,32 @@ export function installPartyMenuIntegration(
     );
   };
 
-  // Only observe DOM mutations briefly after a song menu trigger click instead
-  // of watching every YouTube Music DOM mutation continuously when idle.
+  // Only observe DOM mutations briefly after a song menu trigger click or
+  // right-click instead of watching every YouTube Music DOM mutation when idle.
+  // Watch both childList and visibility attributes so reused popups are caught.
   const observer = new MutationObserver((records) => {
-    const addedMenus = findAddedMenus(records);
-    if (addedMenus.size > 0) refreshMenus(addedMenus);
+    const relevantMenus = findRelevantMenus(records);
+    if (relevantMenus.size > 0) refreshMenus(relevantMenus);
   });
 
   const startBriefObserver = () => {
     observer.disconnect();
     if (observerStopTimer) clearTimeout(observerStopTimer);
+    menuSessionActive = true;
     observer.observe(root.documentElement, {
       childList: true,
       subtree: true,
+      attributes: true,
+      attributeFilter: ["style", "aria-hidden", "hidden"],
     });
     observerStopTimer = setTimeout(() => {
       observerStopTimer = null;
+      menuSessionActive = false;
       observer.disconnect();
     }, OBSERVER_WINDOW_MS);
   };
 
-  const handlePointerDown = (event: PointerEvent) => {
-    const clickedPartyAction = event.composedPath().some(
-      (target) =>
-        target instanceof Element &&
-        target.matches(`[${ACTION_ATTRIBUTE}], [${FALLBACK_ATTRIBUTE}]`),
-    );
-    if (clickedPartyAction) return;
-
-    if (!isSongMenuEvent(event)) {
-      removeFallback();
-      return;
-    }
+  const scheduleMenuScans = (fallbackCoords?: { x: number; y: number }) => {
     removeStaleActions();
     startBriefObserver();
 
@@ -116,16 +115,64 @@ export function installPartyMenuIntegration(
       }, delayMs);
       scanTimers.add(timer);
     }
-    const fallbackTimer = setTimeout(() => {
-      scanTimers.delete(fallbackTimer);
-      if (root.querySelector(`[${ACTION_ATTRIBUTE}]`)) return;
-      const track = selectionStore.peek();
-      if (!track) return;
-      fallback = createFallbackContainer(event.clientX, event.clientY);
-      ensurePartyAction(fallback, track, selectionStore);
-      root.documentElement.append(fallback);
-    }, FALLBACK_DELAY_MS);
-    scanTimers.add(fallbackTimer);
+    if (fallbackCoords) {
+      const fallbackTimer = setTimeout(() => {
+        scanTimers.delete(fallbackTimer);
+        if (root.querySelector(`[${ACTION_ATTRIBUTE}]`)) return;
+        const track = selectionStore.peek();
+        if (!track) return;
+        fallback = createFallbackContainer(fallbackCoords.x, fallbackCoords.y);
+        ensurePartyAction(fallback, track, selectionStore);
+        root.documentElement.append(fallback);
+      }, FALLBACK_DELAY_MS);
+      scanTimers.add(fallbackTimer);
+    }
+  };
+
+  // If MAIN-world renderer data resolves asynchronously after the popup has
+  // already mounted, inject the action immediately instead of waiting for a
+  // later scan timer.
+  const unsubscribeSelection = selectionStore.subscribe((track) => {
+    if (track && menuSessionActive) {
+      scanExistingMenus();
+    }
+  });
+
+  const handlePointerDown = (event: PointerEvent) => {
+    const clickedPartyAction = event.composedPath().some(
+      (target) =>
+        target instanceof Element &&
+        target.matches(`[${ACTION_ATTRIBUTE}], [${FALLBACK_ATTRIBUTE}]`),
+    );
+    if (clickedPartyAction) return;
+
+    // Ignore secondary button here; right-click song menus are handled by
+    // handleContextMenu so we don't prematurely clear fallback or miss rows.
+    if (event.button === 2) return;
+
+    if (!isSongMenuEvent(event)) {
+      removeFallback();
+      return;
+    }
+    scheduleMenuScans({ x: event.clientX, y: event.clientY });
+  };
+
+  const handleContextMenu = (event: MouseEvent) => {
+    const clickedPartyAction = event.composedPath().some(
+      (target) =>
+        target instanceof Element &&
+        target.matches(`[${ACTION_ATTRIBUTE}], [${FALLBACK_ATTRIBUTE}]`),
+    );
+    if (clickedPartyAction) return;
+
+    if (!findTrackFromEvent(event) && !findSongRowFromEvent(event)) {
+      removeFallback();
+      return;
+    }
+    // Right-clicking a song row on YouTube Music opens its custom song popup
+    // menu; scan & observe for that popup without spawning a floating fallback
+    // that could overlap Chrome's native context menu.
+    scheduleMenuScans();
   };
 
   const handleKeyDown = (event: KeyboardEvent) => {
@@ -135,12 +182,16 @@ export function installPartyMenuIntegration(
   };
 
   root.addEventListener("pointerdown", handlePointerDown, true);
+  root.addEventListener("contextmenu", handleContextMenu, true);
   root.addEventListener("keydown", handleKeyDown, true);
 
   return () => {
+    unsubscribeSelection();
     observer.disconnect();
+    menuSessionActive = false;
     if (observerStopTimer) clearTimeout(observerStopTimer);
     root.removeEventListener("pointerdown", handlePointerDown, true);
+    root.removeEventListener("contextmenu", handleContextMenu, true);
     root.removeEventListener("keydown", handleKeyDown, true);
     for (const timer of scanTimers) clearTimeout(timer);
     scanTimers.clear();
@@ -176,7 +227,7 @@ function createFallbackContainer(clientX: number, clientY: number): HTMLElement 
   return container;
 }
 
-function findAddedMenus(records: MutationRecord[]): Set<HTMLElement> {
+function findRelevantMenus(records: MutationRecord[]): Set<HTMLElement> {
   const menus = new Set<HTMLElement>();
   for (const record of records) {
     if (record.target instanceof HTMLElement) {
@@ -184,6 +235,14 @@ function findAddedMenus(records: MutationRecord[]): Set<HTMLElement> {
         MENU_ITEMS_SELECTOR,
       );
       if (containingMenu) menus.add(containingMenu);
+      if (record.type === "attributes") {
+        if (record.target.matches(MENU_ITEMS_SELECTOR)) {
+          menus.add(record.target);
+        }
+        const descendants =
+          record.target.querySelectorAll<HTMLElement>(MENU_ITEMS_SELECTOR);
+        for (const descendant of descendants) menus.add(descendant);
+      }
     }
     for (const node of record.addedNodes) {
       if (!(node instanceof HTMLElement)) continue;
